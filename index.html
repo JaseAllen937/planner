@@ -77,7 +77,7 @@
       <div class="calendar-key" aria-hidden="true">
         <span><i class="cal-dot cal-dot-due"></i>Due</span>
         <span><i class="cal-dot cal-dot-block"></i>Study block</span>
-        <span><i class="cal-dot cal-dot-event"></i>Event</span>
+        <span><i class="cal-dot cal-dot-event"></i>Event (a must)</span>
         <span><i class="cal-dot cal-dot-todo"></i>To-do</span>
       </div>
     </div>
@@ -893,7 +893,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v119';
+const APP_VERSION = 'v120';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -980,6 +980,8 @@ const FOCUS_TYPE_SEEDS = [
   { id: 'work',    label: 'Work',    color: 'blue',   order: 0 },
   { id: 'reading', label: 'Reading', color: 'purple', order: 1 }
 ];
+// v120: events are musts, in an animated neon; their High and Medium priority shows; a study session is a to-do with
+// a recommended time ("Try 3:00 PM") that never counts as missed; an older study block reads as a to-do.
 // v119: an event can be marked done early from its action sheet, and the Hub and focus checker can check one early.
 // v118: calendar events can be checked off (Jase, Nov 6: "make every calander event a to-do so it can be marked").
 // They stay events: Mark done on their day or after, no Skip, never expected, missed or late.
@@ -1653,7 +1655,27 @@ function isCompletedToday(refId) { return !!findCompletion(refId, todayDate()); 
 // v119 (Nov 6: "if I complete something early"): any day, early included, from its action sheet. Only today's
 // and earlier events get the one-tap circle in Upcoming, so the list doesn't fill with circles.
 function eventCheckable(it) { return !!it && !it.trackCompletion && !!it.date; }
-function eventCircle(it) { return eventCheckable(it) && it.date <= todayDate(); }
+function eventCircle(it) { return eventCheckable(it) && (it.date <= todayDate() || isPlanBlock(it)); }
+// v120 (Jase, Nov 7: "study sessions or wtv should not be events but instead to dos"): the planner's timed study
+// block is the to-do with a time. It gets a check ring and the circle on every day, never counts as missed (it
+// isn't a must), and keeps its blue. A plain event is a must: it gets the animated neon.
+function isPlanBlock(it) { return !!it && !it.trackCompletion && !!it.time && NEXT3_PLAN_BLOCK.test(it.notes || ''); }
+// v120 (Nov 7, Jase: "Could you not just make a to-do, have a due date?" ... "I want it to pick a day and recoomend a
+// time"): a study session is a to-do with a recommended time (suggestTime, suggestMin). It shows "Try 3:00 PM", sits
+// in time order with the other to-dos, and never counts toward the day's expected or missed.
+function isStudyTodo(it) { return !!it && !!it.trackCompletion && !!it.suggestTime && NEXT3_PLAN_BLOCK.test(it.notes || ''); }
+function suggestMetaHtml(it) {
+  if (!it || !it.trackCompletion || !it.suggestTime) return '';
+  const len = Number(it.suggestMin) > 0 ? next3Duration(Number(it.suggestMin) / 60) : '';
+  const c = agClock(it.suggestTime);   // the same "4:30 PM" as the time column
+  return `<span class="ag-try">Try ${escapeHtml(c.t + ' ' + c.ap)}</span>` + (len ? `<span class="ag-sep">·</span>${escapeHtml(len)}` : '');
+}
+function prioTagHtml(it) {
+  if (!it || it.trackCompletion) return '';   // a high to-do already reads as Due
+  if (it.priority === 'high') return '<span class="ag-tag ag-tag-high">High</span>';
+  if (it.priority === 'medium') return '<span class="ag-tag ag-tag-med">Medium</span>';
+  return '';
+}
 function eventDone(id) { return state.completions.some(c => c.ref_type === 'item' && c.ref_id === id); }
 function undoEventDone(id) {
   const mine = state.completions.filter(c => c.ref_type === 'item' && c.ref_id === id);
@@ -1844,7 +1866,7 @@ function dailySummary(date) {
   // return shape is unchanged; they contribute nothing (habitsToday is always []).
   const habitsToday = state.habits.filter(h => !h.archived && h.days.includes(dCode));
   // Only trackable to-do items count toward expected/missed — events (trackCompletion:false) are calendar markers.
-  const trackItemsToday = state.items.filter(i => i.date === date && i.trackCompletion);
+  const trackItemsToday = state.items.filter(i => i.date === date && i.trackCompletion && !isStudyTodo(i));   // v120
   // Spaces checkbox blocks due this date count toward completion too (habits are empty now).
   const dueBlocks = (state.blocks || []).filter(b => b.type === 'checkbox' && isDueToday(b, date));
   const doneBlocks = dueBlocks.filter(b => b.checks && b.checks[date]);
@@ -3886,7 +3908,7 @@ function next3Rows(date, nowMin) {
   // A done to-do sinks to the bottom; a done event keeps its place in the day (v118).
   const rank = r => r.done && r.it.trackCompletion ? 5 : ({ due: 0, allday: 1, timed: 2, todo: 3 })[r.kind];
   return rows.sort((a, b) => rank(a) - rank(b)
-    || (a.it.time || '99:99').localeCompare(b.it.time || '99:99')
+    || (a.it.time || a.it.suggestTime || '99:99').localeCompare(b.it.time || b.it.suggestTime || '99:99')
     || (a.it.title || '').localeCompare(b.it.title || ''));
 }
 
@@ -3937,7 +3959,12 @@ function agRowHtml(r, opts) {
     when = `<span class="ag-check${r.done ? ' on' : ''}">${r.done ? icon('check') : ''}</span>`;
   }
   const meta = [];
+  const prioTag = prioTagHtml(it);   // v120: an event's priority shows
+  if (prioTag) meta.push(prioTag);
   if (r.current) meta.push('<span class="ag-live">Now</span>');
+  const tryHtml = suggestMetaHtml(it);   // v120: a to-do's recommended time
+  if (tryHtml) meta.push(tryHtml);
+  if (isStudyTodo(it)) meta.push('<span class="ag-tag">Study</span>');
   if (r.kind === 'timed') {
     const dur = next3Duration(it.duration);
     if (dur) meta.push(escapeHtml(dur));
@@ -3948,6 +3975,8 @@ function agRowHtml(r, opts) {
   if (o.label) meta.push(escapeHtml(o.label));
   const cls = ['ag-row', `ag-k-${r.kind}`];
   if (r.block) cls.push('ag-block');
+  if ((r.kind === 'timed' && !r.block) || r.kind === 'allday') cls.push('ag-event');   // v120: a must, in neon
+  if (!it.trackCompletion && it.priority === 'high') cls.push('ag-prio-high');
   if (r.done) cls.push('ag-done');
   if (r.skipped) cls.push('ag-skipped');
   if (r.past) cls.push('ag-past');
@@ -3957,7 +3986,9 @@ function agRowHtml(r, opts) {
   return `<div class="${cls.join(' ')}"${attrs}>`
     + `<span class="ag-when">${when}</span>`
     + `<span class="ag-rail" aria-hidden="true"></span>`
-    + `<span class="ag-main"><span class="ag-title">${escapeHtml(title)}</span>`
+    + `<span class="ag-main"><span class="ag-title">`
+    + (r.block ? `<span class="ag-ring${r.done ? ' on' : ''}" aria-hidden="true">${r.done ? icon('check') : ''}</span>` : '')
+    + `${escapeHtml(title)}</span>`
     + (meta.length ? `<span class="ag-meta">${meta.join('<span class="ag-sep">·</span>')}</span>` : '')
     + `</span></div>`;
 }
@@ -8367,7 +8398,7 @@ function _upcomingRowHtml(it) {
   const prio = it.priority || 'normal';
   const trackable = !!it.trackCompletion;
   const rel = relativeDateLabel(it.date);
-  const timeStr = it.time ? fmt12(it.time) : '';
+  const timeStr = it.time ? fmt12(it.time) : (it.trackCompletion && it.suggestTime ? 'try ' + fmt12(it.suggestTime) : '');
 
   const checkHtml = trackable || eventCircle(it)   // v118: today's events get the circle too (v119: not future ones)
     ? `<button type="button" class="upcoming-check" data-id="${it.id}" aria-label="Mark done"></button>`
@@ -8387,6 +8418,7 @@ function _upcomingRowHtml(it) {
         <div class="upcoming-meta">
           <span class="relative-label rel-${rel.cls}">${escapeHtml(rel.text)}</span>
           ${timeHtml}
+          ${prioTagHtml(it)}
         </div>
       </div>
     </div>
@@ -11280,12 +11312,15 @@ function applyInboxRow(row) {
     const notes = typeof p.notes === 'string' ? p.notes.trim() : '';
     const created_at = createdAt.toISOString();
     if (p.kind === 'todo') {
-      state.items.push({
-        id: row.op_id,
-        title, trackCompletion: true, priority: p.priority,
-        date, notes,
-        created_at
-      });
+      const todo = { id: row.op_id, title, trackCompletion: true, priority: p.priority, date, notes, created_at };
+      if (p.time != null) {   // v120: a recommended time, never a calendar slot
+        if (!(typeof p.time === 'string' && INBOX_HHMM.test(p.time))) return reject('invalid time');
+        const durMin = Number(p.duration_min);
+        if (!Number.isInteger(durMin) || durMin <= 0) return reject('recommended time needs duration_min');
+        todo.suggestTime = p.time;
+        todo.suggestMin = durMin;
+      }
+      state.items.push(todo);
     } else {
       if (!date) return reject('event needs a date');
       let time = null, duration = null;
@@ -11341,7 +11376,7 @@ function applyInboxRow(row) {
     if (p.kind != null && p.kind !== (isTodo ? 'todo' : 'event')) return reject('kind mismatch');
     const set = (p.set && typeof p.set === 'object' && !Array.isArray(p.set)) ? p.set : null;
     if (!set || !Object.keys(set).length) return reject('nothing to change');
-    const allowed = isTodo ? ['title', 'date', 'priority', 'notes'] : ['title', 'date', 'priority', 'notes', 'time', 'duration_min'];
+    const allowed = ['title', 'date', 'priority', 'notes', 'time', 'duration_min'];   // v120: a to-do's time is a recommendation
     for (const k of Object.keys(set)) if (!allowed.includes(k)) return reject('invalid field ' + k);
     const next = {};
     if ('title' in set) {
@@ -11364,13 +11399,15 @@ function applyInboxRow(row) {
     }
     if ('time' in set || 'duration_min' in set) {
       if (!('time' in set) || !('duration_min' in set)) return reject('time and duration_min go together');
-      if (set.time === null) { next.time = null; next.duration = null; }
-      else {
+      if (set.time === null) {
+        if (isTodo) { next.suggestTime = null; next.suggestMin = null; }
+        else { next.time = null; next.duration = null; }
+      } else {
         if (!(typeof set.time === 'string' && INBOX_HHMM.test(set.time))) return reject('invalid time');
         const durMin = Number(set.duration_min);
         if (!Number.isInteger(durMin) || durMin <= 0) return reject('timed event needs duration_min');
-        next.time = set.time;
-        next.duration = durMin / 60;
+        if (isTodo) { next.suggestTime = set.time; next.suggestMin = durMin; }
+        else { next.time = set.time; next.duration = durMin / 60; }
       }
     }
     if (Object.keys(next).every(k => (it[k] ?? null) === next[k])) return done('already so');
