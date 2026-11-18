@@ -647,6 +647,7 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 const SESSION_KEY   = 'agendaai_session';     // { access_token, refresh_token, user_id, email }
 const SYNCED_AT_KEY = 'agendaai_synced_at';   // ISO timestamp of last successful pull/push
 // Account-switch guard (device-side only — NEVER written into the synced blob):
+const SYNC_BASE_KEY = 'agendaai_sync_base_v1';   // v121: the cloud copy this device last read or wrote (version + record hashes)
 const OWNER_KEY = 'agendaai_owner';                 // user_id this device's data belongs to
 const stashKeyFor = uid => 'agendaai_stash_' + uid; // per-account stashed blob (shared-computer safety)
 
@@ -893,7 +894,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v120';
+const APP_VERSION = 'v121';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -10594,7 +10595,7 @@ function mergeDayEntry(local, remote, remoteIsNewer) {
 // nothing for isTombstoned to compare — and a date-keyed tombstone would make the
 // day permanently unwritable (v99). So daily_state does not participate in
 // tombstones at all: union by date, field-merge, keep every day.
-function mergeDailyState(localState, remoteState, remoteIsNewer) {
+function mergeDailyState(localState, remoteState, remoteIsNewer, base) {
   const localArr = asArray(localState.daily_state);
   const remoteArr = asArray(remoteState.daily_state);
   const dates = new Set();
@@ -10604,7 +10605,7 @@ function mergeDailyState(localState, remoteState, remoteIsNewer) {
   for (const date of dates) {
     const l = localArr.find(d => d.date === date) || null;
     const r = remoteArr.find(d => d.date === date) || null;
-    out.push(mergeDayEntry(l, r, remoteIsNewer));
+    out.push(mergeDayEntry(l, r, (l && r) ? remoteWins(base, 'daily_state', date, l, r, remoteIsNewer) : remoteIsNewer));
   }
   return out;
 }
@@ -10739,7 +10740,42 @@ function mergeScalarField(merged, localState, remoteState, spec) {
   dest[spec.at]    = winner[spec.at];
 }
 
-function mergeStates(localState, remoteState) {
+// ---- v121: three-way merge (Nov 18) ----
+// Jase, Nov 18: "No why does it keep auto deleting". The merge picked a whole side by the blob's updated_at, and any
+// save bumps that, so a device holding an old copy looked "newer" and its old records won. Now each device keeps the
+// cloud copy it last read or wrote as a fingerprint per record (syncBaseOf). A record this device hasn't changed since
+// takes the cloud's version; one only this device changed keeps its own; only when both changed does the newer blob
+// win, as before. With no fingerprint (first sync after the update) it's exactly the old rule.
+function syncHash(v) {
+  const str = JSON.stringify(v === undefined ? null : v);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(36) + '.' + str.length.toString(36);
+}
+function syncBaseOf(s) {
+  s = s || {};
+  const out = { top: {}, daily_state: {} };
+  for (const k of Object.keys(s)) if (k !== 'meta') out.top[k] = syncHash(s[k]);
+  for (const col of MERGE_COLLECTIONS) {
+    const m = {};
+    for (const r of asArray(col.get(s))) if (r && r.id != null) m[r.id] = syncHash(r);
+    out[col.key] = m;
+  }
+  for (const r of asArray(s.daily_state)) if (r && r.date) out.daily_state[r.date] = syncHash(r);
+  return out;
+}
+// Which side wins a record both sides hold: true = the cloud's.
+function remoteWins(base, key, id, local, remote, remoteIsNewer) {
+  const b = base && base[key] && base[key][id];
+  if (b) {
+    const lh = syncHash(local), rh = syncHash(remote);
+    if (lh === b && rh !== b) return true;    // only the cloud changed it
+    if (rh === b && lh !== b) return false;   // only this device changed it
+  }
+  return remoteIsNewer;
+}
+
+function mergeStates(localState, remoteState, base) {
   const localAt = blobUpdatedAt(localState);
   const remoteAt = blobUpdatedAt(remoteState);
   const remoteIsNewer = remoteAt > localAt;
@@ -10747,6 +10783,15 @@ function mergeStates(localState, remoteState) {
 
   // Base merged blob on the newer side so scalars/singletons come from it.
   const merged = JSON.parse(JSON.stringify(newer));
+  // v121: a top-level part only one side changed since the last sync comes from that side (templates, activeFocus,
+  // settings). The collections below still merge record by record inside it.
+  if (base && base.top) {
+    for (const k of new Set([...Object.keys(localState || {}), ...Object.keys(remoteState || {})])) {
+      if (k === 'meta' || !(k in localState) || !(k in remoteState)) continue;
+      const win = remoteWins(base, 'top', k, localState[k], remoteState[k], remoteIsNewer) ? remoteState : localState;
+      merged[k] = JSON.parse(JSON.stringify(win[k] === undefined ? null : win[k]));
+    }
+  }
 
   // 1. Tombstones: union, later timestamp wins.
   const tomb = unionTombstones(
@@ -10771,13 +10816,20 @@ function mergeStates(localState, remoteState) {
     const newerArr = remoteIsNewer ? remoteArr : localArr;
     const byId = new Map();
     for (const r of olderArr) if (r && r.id != null) byId.set(r.id, r); // seed older
+    const olderById = new Map(byId);
     for (const r of newerArr) {
       if (!r || r.id == null) continue;
+      if (!olderById.has(r.id)) { byId.set(r.id, r); continue; }
+      // On both sides: v121 picks the winner three-way (remoteWins); with no fingerprint, the newer blob.
+      const o = olderById.get(r.id);
+      const loc = remoteIsNewer ? o : r, rem = remoteIsNewer ? r : o;
+      const cloud = remoteWins(base, col.key, r.id, loc, rem, remoteIsNewer);
+      const win = cloud ? rem : loc, lose = cloud ? loc : rem;
       // BLOCKS: when the same block is on both sides, merge in-record accumulating
-      // data (checks/entries/count/current) instead of the newer whole-record
-      // clobbering the other's completions. All other collections: newer wins.
-      if (col.key === 'blocks' && byId.has(r.id)) byId.set(r.id, mergeBlockPair(byId.get(r.id), r));
-      else                                        byId.set(r.id, r);
+      // data (checks/entries/count/current) instead of the winner whole-record
+      // clobbering the other's completions. All other collections: the winner.
+      if (col.key === 'blocks') byId.set(r.id, mergeBlockPair(lose, win));
+      else                      byId.set(r.id, win);
     }
     const outArr = [];
     for (const rec of byId.values()) {
@@ -10789,7 +10841,7 @@ function mergeStates(localState, remoteState) {
 
   // 3. daily_state (date-keyed): union by date, field-wise merge. NOT tombstoned
   // (v99): the key would be the day's identity, making it permanently unwritable.
-  merged.daily_state = mergeDailyState(localState, remoteState, remoteIsNewer);
+  merged.daily_state = mergeDailyState(localState, remoteState, remoteIsNewer, base);
 
   // 3b. code.virtueNotes (object keyed by virtue id): field-wise merge so a note
   // written on either device survives the scalar whole-object copy.
@@ -10943,18 +10995,96 @@ async function supaPull() {
   return rows.length ? rows[0] : null;
 }
 
-async function supaPush(blob) {
+async function supaPush(blob, at) {
   const session = getSession();
-  if (!session) return;
+  if (!session) return null;
+  at = at || nowIso();
   await supaFetch(`/app_state`, {
     method: 'POST',
     headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
     body: JSON.stringify({
       user_id: session.user_id,
       data: blob,
-      updated_at: nowIso()
+      updated_at: at
     })
   });
+  return at;
+}
+
+// ---- v121: safe writes (Nov 18) ----
+// Jase, Nov 18: "No why does it keep auto deleting". On Nov 10, twice on Nov 17 and at 7:04 AM Nov 18 the cloud copy
+// went back to an old one: 12 checks undone, a sleep row and three School sessions deleted, a to-do gone; by 8:35 AM it
+// was all back. Every save uploaded this device's whole copy over the cloud's without reading it first, so a device
+// holding an old copy (a tab left open, a laptop back after a day) that saved anything before its pull-on-return ran
+// (a new day's first render saves) replaced everything newer. The next device to merge brought most of it back.
+// Now a write lands only if the cloud is still the version this device last read or wrote (updated_at). If another
+// device wrote since, this one reads the cloud, merges three-way and tries again. It never writes over what it
+// hasn't seen.
+let _remoteVersion = null;     // updated_at of the cloud copy this device last read or wrote
+const SAFE_WRITE_TRIES = 4;
+
+function loadSyncBase() {
+  try {
+    const b = JSON.parse(localStorage.getItem(SYNC_BASE_KEY) || 'null');
+    return (b && b.h) ? b : null;
+  } catch { return null; }
+}
+function rememberSynced(blob, version) {
+  _remoteVersion = version || null;
+  try { localStorage.setItem(SYNC_BASE_KEY, JSON.stringify({ v: _remoteVersion, h: syncBaseOf(blob) })); }
+  catch (e) { console.warn('Sync base not saved:', e); }
+}
+// Merge the cloud's copy into this device's, three-way, and remember the cloud copy as the new base.
+function mergeFromCloud(remote) {
+  const b = loadSyncBase();
+  state = mergeStates(state, remote.data || {}, b && b.h);
+  saveStateLocalOnly();
+  rememberSynced(remote.data || {}, remote.updated_at);
+}
+// Write only over the version this device last saw: 0 rows back = another device wrote since.
+async function supaWriteIf(blob, at, version) {
+  const session = getSession();
+  if (!session) return [];
+  const r = await supaFetch(`/app_state?user_id=eq.${session.user_id}&updated_at=eq.${encodeURIComponent(version)}&select=updated_at`, {
+    method: 'PATCH',
+    headers: { Prefer: 'return=representation' },
+    body: JSON.stringify({ data: blob, updated_at: at })
+  });
+  const rows = await r.json().catch(() => []);
+  return Array.isArray(rows) ? rows : [];
+}
+// This device's state, written to the cloud without replacing anything it hasn't seen. Returns { merged } (true when
+// the cloud had newer changes, now merged in and on screen after render()). Throws when it can't get a write in.
+async function writeSafely() {
+  if (_remoteVersion == null) { const b = loadSyncBase(); if (b && b.v) _remoteVersion = b.v; }
+  let merged = false;
+  for (let i = 0; i < SAFE_WRITE_TRIES; i++) {
+    let tried = null;
+    if (_remoteVersion) {
+      tried = _remoteVersion;
+      const snap = JSON.parse(JSON.stringify(state));
+      const at = nowIso();
+      const rows = await supaWriteIf(snap, at, tried);
+      if (rows.length) { rememberSynced(snap, rows[0].updated_at || at); return { merged }; }
+    }
+    const remote = await supaPull();
+    if (!remote) {                                   // no cloud copy yet: the first device writes it
+      const snap = JSON.parse(JSON.stringify(state));
+      rememberSynced(snap, await supaPush(snap));
+      return { merged };
+    }
+    if (tried && remote.updated_at === tried) {
+      // Nobody wrote, yet the write didn't take (the database refused the conditional write). This device holds the
+      // cloud copy plus its own changes, so the plain write is safe here; say so in the console.
+      console.warn('Sync: the conditional write was refused; writing over the unchanged cloud copy');
+      const snap = JSON.parse(JSON.stringify(state));
+      rememberSynced(snap, await supaPush(snap));
+      return { merged };
+    }
+    mergeFromCloud(remote);
+    merged = true;
+  }
+  throw new Error('Sync: the cloud copy kept changing during the write; trying again later');
 }
 
 // ---- Sync orchestration ----
@@ -11010,10 +11140,11 @@ async function _doPush() {
     return;
   }
   try {
-    await supaPush(state);
+    const res = await writeSafely();
     _pendingPush = false; _pushFailed = false; _retryCount = 0;
     localStorage.setItem(SYNCED_AT_KEY, nowIso());
     setSyncStatus('synced');
+    if (res.merged) { render(); maybeShowMorningPopup(); }   // another device's newer changes, now merged in
   } catch (e) {
     console.warn('Sync push failed:', e);
     _pendingPush = false;   // <-- the fix: no longer in flight, pulls are unblocked
@@ -11044,19 +11175,19 @@ async function initialSync() {
     const remote = await supaPull();
     if (!remote) {
       // No remote row yet — first device. Push local up.
-      await supaPush(state);
+      const snap = JSON.parse(JSON.stringify(state));
+      rememberSynced(snap, await supaPush(snap));
     } else {
       // Both a local and a remote blob exist — MERGE instead of whole-blob
       // replace, so neither device's changes are lost. ensureShape (inside
       // mergeStates) applies schema migrations to the remote side too.
-      const remoteData = remote.data || {};
-      const merged = mergeStates(state, remoteData);
-      state = merged;
-      saveStateLocalOnly();
+      // v121: three-way against the cloud copy this device last saw.
+      mergeFromCloud(remote);
       render();
       maybeShowMorningPopup();   // merged data may now hold today's wake_time -> close the popup
-      // Push the merged truth up once so the cloud converges to it.
-      await supaPush(state);
+      // Push the merged truth up once so the cloud converges to it (v121: only over the copy just read).
+      const res = await writeSafely();
+      if (res.merged) { render(); maybeShowMorningPopup(); }
     }
     localStorage.setItem(SYNCED_AT_KEY, nowIso());
     // This device's data now belongs to the signed-in user. Single write point
@@ -11158,9 +11289,8 @@ async function pullOnReturn() {
   try {
     const remote = await supaPull();
     if (!remote || !remote.data) return;
-    const merged = mergeStates(state, remote.data);
-    state = merged;
-    saveStateLocalOnly();
+    if (_pendingPush || _syncTimer) return;   // v121: a save happened during the pull; its write merges instead
+    mergeFromCloud(remote);
     render();
     maybeShowMorningPopup();   // merged data may now hold today's wake_time -> close the popup
     setSyncStatus('synced');
@@ -12063,24 +12193,19 @@ async function syncNow() {
   if (st) st.textContent = 'Syncing…';
   try {
     if (!navigator.onLine) throw new Error('offline');
-    // Push any outstanding local change first, cancelling scheduled/retry pushes.
-    if (_pendingPush || _pushFailed) {
-      if (_syncTimer)  { clearTimeout(_syncTimer);  _syncTimer = null; }
-      if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
-      await supaPush(state);
-      _pendingPush = false; _pushFailed = false; _retryCount = 0;
-    }
+    // Cancel scheduled/retry pushes; this does the write.
+    if (_syncTimer)  { clearTimeout(_syncTimer);  _syncTimer = null; }
+    if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
     const remote = await supaPull();   // throws here -> state untouched
     if (remote && remote.data) {
-      state = mergeStates(state, remote.data);
-      saveStateLocalOnly();            // pull path: never bumps updated_at, never pushes
+      mergeFromCloud(remote);          // pull path: never bumps updated_at
       render();
       maybeShowMorningPopup();         // merged data may now hold today's wake_time -> close the popup
-      // Converge the cloud to the merged truth; a failure here just marks the
-      // push for retry and does NOT roll back the (correct) merged local state.
-      try { await supaPush(state); _pushFailed = false; }
-      catch (e) { console.warn('Sync now push-back failed:', e); _pushFailed = true; _scheduleRetry(); }
     }
+    // Converge the cloud to the merged truth (v121: only over the copy just read; merges again if it moved).
+    const res = await writeSafely();
+    _pendingPush = false; _pushFailed = false; _retryCount = 0;
+    if (res.merged) { render(); maybeShowMorningPopup(); }
     localStorage.setItem(SYNCED_AT_KEY, nowIso());
     setSyncStatus('synced');
     if (st) st.textContent = 'Synced';
