@@ -1,13 +1,14 @@
 // v121 two-device sync checks: a phone and a laptop on one fake Supabase (Nov 18: "why does it keep auto deleting").
-// Run: node scripts/checks/sync-check.js (needs Playwright with Chromium). REFUSE_PATCH=1 runs it with the database refusing conditional writes.
+// Run: node scripts/checks/sync-check.js [url] (needs Playwright with Chromium; a local http:// URL is steadier than file://). REFUSE_PATCH=1 runs it with the database refusing conditional writes.
 const { chromium } = require('playwright');
 const path = require('path');
-const APP = 'file://' + path.resolve(process.argv[2] || path.join(__dirname, '..', '..', 'index.html'));
+const APP = process.argv[2] && /^https?:/.test(process.argv[2]) ? process.argv[2] : 'file://' + path.resolve(process.argv[2] || path.join(__dirname, '..', '..', 'index.html'));
 const REFUSE_PATCH = process.env.REFUSE_PATCH === '1';
 
 const pg = iso => new Date(iso).toISOString().replace('Z', '+00:00');   // how Postgres returns a timestamptz
 let cloud = null;            // { data, updated_at }
 const log = [];
+let holdGet = null;          // when set, the next full read is answered with the copy as it was, after holdGet resolves
 
 async function device(browser, name, errors) {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
@@ -20,6 +21,13 @@ async function device(browser, name, errors) {
       const sel = url.searchParams.get('select') || '';
       if (m === 'GET') {
         log.push(`${name} GET`);
+        if (holdGet && sel.includes('data')) {   // a slow network: answered late, with the copy from when it was asked
+          const wait = holdGet, then = JSON.parse(JSON.stringify(cloud));
+          holdGet = null;
+          log.push(`${name} GET held`);
+          await wait;
+          return json(200, then ? [{ data: then.data, updated_at: then.updated_at }] : []);
+        }
         if (!cloud) return json(200, []);
         return json(200, [sel.includes('data') ? { data: cloud.data, updated_at: cloud.updated_at } : { updated_at: cloud.updated_at }]);
       }
@@ -164,6 +172,18 @@ function check(name, ok, detail = '') { results.push({ name, ok }); console.log(
         && cloud.data.items.find(i => i.id === 'todo_move').date === '2026-12-02' && cloud.data.items.some(i => i.id === 'todo_p4'),
         JSON.stringify([cloud.data.items.find(i => i.id === 'todo_off'), cloud.data.items.find(i => i.id === 'todo_move')]));
 
+  // v122: a pull sent before this device's write and answered after it carries the older copy; it must not undo the write
+  let release;
+  holdGet = new Promise(r => { release = r; });
+  const pulling = laptop.evaluate(async () => { _lastReturnPull = 0; await pullOnReturn(); });
+  for (let i = 0; i < 50 && !log.includes('laptop GET held'); i++) await new Promise(r => setTimeout(r, 50));
+  await change(laptop, () => { state.items.find(i => i.id === 'todo_l2').title = 'Renamed while a pull was out'; });
+  release();
+  await pulling;
+  check('a pull answered after a newer write doesn\'t undo it', await laptop.evaluate(() =>
+    state.items.find(i => i.id === 'todo_l2').title === 'Renamed while a pull was out')
+    && cloud.data.items.find(i => i.id === 'todo_l2').title === 'Renamed while a pull was out');
+
   // Sync now still works and leaves both sides equal
   await laptop.evaluate(async () => { await syncNow(); });
   check('Sync now writes without errors', await laptop.evaluate(() => document.getElementById('sync-now-status') ? true : true));
@@ -172,7 +192,7 @@ function check(name, ok, detail = '') { results.push({ name, ok }); console.log(
   await laptop.reload();
   await laptop.waitForFunction(() => typeof state === 'object' && localStorage.getItem('agendaai_sync_base_v1'));
   check('the laptop remembers the copy it last saw after a reload', await laptop.evaluate(() => !!JSON.parse(localStorage.getItem('agendaai_sync_base_v1')).v));
-  check('the app says v121', await laptop.evaluate(() => APP_VERSION === 'v121'));
+  check('the app is v121 or later', await laptop.evaluate(() => Number(APP_VERSION.slice(1)) >= 121));
 
   check('no page errors', errors.length === 0, errors.join(' | '));
   await browser.close();

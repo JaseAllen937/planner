@@ -1372,6 +1372,28 @@ textarea { min-height: 80px; resize: vertical; line-height: 1.4; }
   line-height: 1.4;
   font-weight: 500;
 }
+/* v122: pause */
+.focus-pause-btn {
+  width: 100%;
+  min-height: 52px;
+  font-size: 16px;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+.focus-paused-line {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  margin-top: 4px;
+}
+.focus-overlay-mode.focus-paused .focus-tap-zone {
+  background: var(--surface-2, rgba(120, 120, 128, 0.12));
+  border-color: var(--separator);
+  color: var(--text-secondary);
+  cursor: default;
+}
+.focus-overlay-mode.focus-paused .focus-count,
+.focus-overlay-mode.focus-paused .focus-timer { opacity: 0.55; }
 .focus-controls {
   display: grid;
   grid-template-columns: 1fr 2fr 1fr;

@@ -419,10 +419,12 @@
       <div class="focus-count" id="focus-count">0</div>
       <div class="focus-count-label">lapses</div>
       <div class="focus-timer" id="focus-timer">0:00</div>
+      <div class="focus-paused-line" id="focus-paused-line" hidden>Paused. The timer stops until you resume.</div>
       <div class="focus-tap-hint focus-countdown-line" id="focus-countdown-line" hidden></div>
       <div class="focus-tap-hint" id="focus-plan-line" hidden></div>
-      <div class="focus-tap-hint">Tap anywhere here when you notice your focus slipped</div>
+      <div class="focus-tap-hint" id="focus-tap-line">Tap anywhere here when you notice your focus slipped</div>
     </button>
+    <button type="button" class="btn focus-pause-btn" id="focus-pause-btn">Pause</button>
     <div class="focus-controls">
       <button type="button" class="btn focus-control-btn" id="focus-undo-btn">Undo</button>
       <button type="button" class="btn btn-primary focus-control-btn" id="focus-end-btn">End &amp; Save</button>
@@ -894,7 +896,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v121';
+const APP_VERSION = 'v122';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -2328,7 +2330,7 @@ function todayFocusStats() {
   let totalHours = 0;
   let totalLapses = 0;
   for (const s of sessions) {
-    const hours = (new Date(s.end).getTime() - new Date(s.start).getTime()) / 3600000;
+    const hours = focusSessHours(s);   // v122: leaves out paused time
     if (hours > 0) totalHours += hours;
     totalLapses += (s.lapses | 0);
   }
@@ -2402,7 +2404,7 @@ function renderFocusCard() {
       ` · ~${Math.round(stats.rate)} lapses/hr`;
     summary = `${stats.count} session${stats.count === 1 ? '' : 's'} · ${hoursToHuman(stats.totalHours)} focused${lapseStr}`;
   } else if (active) {
-    summary = 'Focus session running…';
+    summary = focusIsPaused(state.activeFocus) ? 'Focus session paused' : 'Focus session running…';
   } else {
     summary = 'Tap to start a deep-work block. Log each time you notice your focus slipped.';
   }
@@ -2412,8 +2414,9 @@ function renderFocusCard() {
   if (active) {
     const tl = focusTypeLabel(state.activeFocus.type);
     if (tl) summary += ` · ${tl}`;
+    if (stats.count > 0 && focusIsPaused(state.activeFocus)) summary += ' · paused';   // v122
   }
-  const btnLabel = active ? 'Resume Focus Session' : 'Start Focus Session';
+  const btnLabel = !active ? 'Start Focus Session' : focusIsPaused(state.activeFocus) ? 'Open Paused Session' : 'Resume Focus Session';
 
   // Type picker: only when NO session is active (mid-session the type is fixed).
   // One button per unarchived type, in `order`; labels escaped, dot from the palette.
@@ -2566,7 +2569,8 @@ let _focusChime = null;
 let _countdownTimer = null;
 let _focusWakeLock = null;
 function focusCountdownEndMs(af) {
-  return af && af.countdownMin ? Date.parse(af.start) + af.countdownMin * 60000 : NaN;
+  // v122: paused time pushes the end back (while paused, the time left stands still)
+  return af && af.countdownMin ? Date.parse(af.start) + af.countdownMin * 60000 + focusPausedMs(af) : NaN;
 }
 // A short three-note chime, made here (no sound file to cache): 16-bit mono WAV in a Blob, played by an <audio>
 // element so it still plays with the ringer switch off.
@@ -2622,7 +2626,7 @@ function scheduleFocusCountdown() {
   clearTimeout(_countdownTimer); _countdownTimer = null;
   const af = state.activeFocus;
   const end = focusCountdownEndMs(af);
-  if (!isFinite(end)) { holdFocusWakeLock(false); return; }
+  if (!isFinite(end) || focusIsPaused(af)) { holdFocusWakeLock(false); return; }
   holdFocusWakeLock(true);
   const left = end - Date.now();
   if (left <= 0) { completeFocusCountdown(); return; }
@@ -2632,7 +2636,7 @@ function scheduleFocusCountdown() {
 function completeFocusCountdown() {
   const af = state.activeFocus;
   const end = focusCountdownEndMs(af);
-  if (!isFinite(end) || Date.now() < end) return;
+  if (!isFinite(end) || focusIsPaused(af) || Date.now() < end) return;
   clearTimeout(_countdownTimer); _countdownTimer = null;
   const late = Date.now() - end > CHIME_LATE_MS;
   const label = focusTypeLabel(af.type) || 'Countdown';
@@ -2647,9 +2651,67 @@ document.addEventListener('visibilitychange', () => {
   scheduleFocusCountdown();   // back in the app: done if the time passed, and the wake lock comes back
 });
 
+// ---- v122: pause (Nov 19) ----
+// Jase, Nov 19: "we should add a pause button to the focus sessions. That would be a huge improvement".
+// While paused, activeFocus.pausedAt holds when; activeFocus.pauses lists the finished ones ({ from, to }). Paused time
+// never counts: a saved session keeps its real start and end and adds pauses and pausedMin, and every length goes
+// through focusSessHours (saved) or focusActiveMs (running). While paused the timer stands still, lapse taps are off,
+// a countdown waits, and the phone nudge sees the session as ended (focus_end on pause; resume logs focus_start under
+// a new key, af.nudgeKey, so the nudge counts from the resume). Lapse offsets stay seconds from the real start.
+function focusPausedMs(af, upTo = Date.now()) {
+  let ms = 0;
+  for (const p of (af && Array.isArray(af.pauses) ? af.pauses : [])) {
+    const a = Date.parse(p && p.from), b = Math.min(Date.parse(p && p.to), upTo);
+    if (isFinite(a) && isFinite(b) && b > a) ms += b - a;
+  }
+  if (af && af.pausedAt) {
+    const a = Date.parse(af.pausedAt);
+    if (isFinite(a) && upTo > a) ms += upTo - a;
+  }
+  return ms;
+}
+function focusActiveMs(af, upTo = Date.now()) {
+  const a = Date.parse(af && af.start);
+  return isFinite(a) ? Math.max(0, upTo - a - focusPausedMs(af, upTo)) : 0;
+}
+function focusIsPaused(af) { return !!(af && af.pausedAt); }
+function focusNudgeKey(af) { return (af && af.nudgeKey) || (af && af.start); }
+
+function pauseFocusSession() {
+  const af = state.activeFocus;
+  if (!af || af.pausedAt) return;
+  af.pausedAt = nowIso();
+  clearTimeout(_countdownTimer); _countdownTimer = null;
+  if (af.countdownMin) holdFocusWakeLock(false);
+  saveState();
+  logQueued('focus_end', { focus_start: focusNudgeKey(af) });   // no "still focused?" pings while paused
+  refreshFocusOverlayDynamic();
+  render();
+}
+function resumeFocusSession() {
+  const af = state.activeFocus;
+  if (!af || !af.pausedAt) return;
+  const now = nowIso();
+  if (!Array.isArray(af.pauses)) af.pauses = [];
+  af.pauses.push({ from: af.pausedAt, to: now });
+  delete af.pausedAt;
+  af.nudgeKey = now;
+  saveState();
+  logQueued('focus_start', { focus_start: now });
+  if (af.countdownMin) scheduleFocusCountdown();
+  refreshFocusOverlayDynamic();
+  render();
+}
+function toggleFocusPause() {
+  if (focusIsPaused(state.activeFocus)) resumeFocusSession();
+  else pauseFocusSession();
+}
+
 function endFocusSession() {
-  if (!state.activeFocus) { closeFocusOverlay(); return; }
-  finishFocusSession(new Date(), false);   // end = the tap, before any sheet opens
+  const af = state.activeFocus;
+  if (!af) { closeFocusOverlay(); return; }
+  // end = the tap, before any sheet opens; while paused, the moment it was paused (the last focused minute)
+  finishFocusSession(af.pausedAt ? new Date(af.pausedAt) : new Date(), false);
 }
 
 // v105: ends the running session at `endAt`. Under a minute -> dropped (logged
@@ -2664,10 +2726,10 @@ function finishFocusSession(endAt, stated, opts = {}) {
   closeFocusOverlay();
   clearTimeout(_countdownTimer); _countdownTimer = null;
   if (af.countdownMin) holdFocusWakeLock(false);
-  if (!(endAt.getTime() - startMs >= FOCUS_MIN_SAVE_MS)) {
+  if (!(focusActiveMs(af, endAt.getTime()) >= FOCUS_MIN_SAVE_MS)) {   // v122: paused time doesn't count
     state.activeFocus = null;
     saveState();
-    logQueued('focus_end', { focus_start: af.start });
+    logQueued('focus_end', { focus_start: focusNudgeKey(af) });
     toast('Under a minute, not saved');
     render();
     return;
@@ -2693,10 +2755,20 @@ function finishFocusSession(endAt, stated, opts = {}) {
   if (af.plan && typeof af.plan.text === 'string' && af.plan.text) rec.plan = JSON.parse(JSON.stringify(af.plan));
   if (stated) rec.endStated = true;
   if (af.countdownMin) rec.countdownMin = af.countdownMin;   // v117: what it was set for (ended early = shorter)
+  // v122: the pauses inside [start, end], and their total, so every length can leave them out
+  const endMs = endAt.getTime();
+  const pauses = (Array.isArray(af.pauses) ? af.pauses : []).concat(af.pausedAt ? [{ from: af.pausedAt, to: endAt.toISOString() }] : [])
+    .map(p => ({ a: Date.parse(p && p.from), b: Math.min(Date.parse(p && p.to), endMs) }))
+    .filter(p => isFinite(p.a) && isFinite(p.b) && p.b > p.a)
+    .map(p => ({ from: new Date(p.a).toISOString(), to: new Date(p.b).toISOString() }));
+  if (pauses.length) {
+    rec.pauses = pauses;
+    rec.pausedMin = Math.round(pauses.reduce((m, p) => m + (Date.parse(p.to) - Date.parse(p.from)), 0) / 600) / 100;
+  }
   state.focusSessions.push(rec);
   state.activeFocus = null;
   saveState();
-  logQueued('focus_end', { focus_start: af.start });
+  logQueued('focus_end', { focus_start: focusNudgeKey(af) });
   render();
   if (opts.countdown) return;   // a wall stare has nothing to "get done"; the toast says it's saved
   openFocusDoneSheet(rec.id);
@@ -2745,7 +2817,7 @@ function focusNightDay(ms) { return ymd(new Date(ms - 6 * 60 * 60 * 1000)); }
 function focusBoundaryPassed(af, now) { return focusNightDay(now) > focusNightDay(Date.parse(af.start)); }
 function focusIsForgotten(af, now = Date.now()) {
   if (!af || !af.start || !isFinite(Date.parse(af.start))) return false;
-  if (af.countdownMin) return false;   // v117: a countdown ends itself at its length; never "still running?"
+  if (af.countdownMin && !af.pausedAt) return false;   // v117: a countdown ends itself at its length (v122: unless paused)
   if (focusBoundaryPassed(af, now)) return true;
   const still = af.stillGoingAt ? Date.parse(af.stillGoingAt) : NaN;
   const since = isFinite(still) ? still : Date.parse(af.start);
@@ -2781,7 +2853,8 @@ function openFocusForgotSheet() {
   const maxV = focusLocalInputValue(now);
   let minV = focusLocalInputValue(startMs + 60 * 1000);
   if (minV > maxV) minV = maxV;
-  const defV = focusLocalInputValue(Math.min(startMs + 60 * 60 * 1000, now));
+  const defV = focusLocalInputValue(af.pausedAt ? Math.max(startMs + 60 * 1000, Math.min(Date.parse(af.pausedAt), now))   // v122: paused: when it was paused
+                                                  : Math.min(startMs + 60 * 60 * 1000, now));
   spaceForm = { mode: 'focus-forgot' };
   const panel = document.getElementById('space-sheet-panel');
   panel.innerHTML = `
@@ -2824,7 +2897,7 @@ function openFocusForgotSheet() {
 function discardFocusSession() {
   if (!state.activeFocus) { closeFocusOverlay(); return; }
   if (!confirm('Discard this focus session? Nothing will be saved.')) return;
-  const discardedStart = state.activeFocus.start;
+  const discardedStart = focusNudgeKey(state.activeFocus);
   if (state.activeFocus.countdownMin) { clearTimeout(_countdownTimer); _countdownTimer = null; holdFocusWakeLock(false); }
   state.activeFocus = null;
   saveState();
@@ -2835,7 +2908,7 @@ function discardFocusSession() {
 }
 
 function incrementFocusLapse() {
-  if (!state.activeFocus) return;
+  if (!state.activeFocus || focusIsPaused(state.activeFocus)) return;   // v122: paused: no lapses
   state.activeFocus.lapses = (state.activeFocus.lapses | 0) + 1;
   // Record when (seconds from session start) this lapse happened.
   if (!Array.isArray(state.activeFocus.lapseOffsets)) state.activeFocus.lapseOffsets = [];
@@ -2886,10 +2959,21 @@ function refreshFocusOverlayDynamic() {
       timerEl.textContent = formatFocusTimer(Math.max(0, left) + 999);   // counts 15:00 down to 0:01, then done
       if (left <= 0) completeFocusCountdown();
     } else {
-      const elapsed = Date.now() - new Date(state.activeFocus.start).getTime();
-      timerEl.textContent = formatFocusTimer(elapsed);
+      timerEl.textContent = formatFocusTimer(focusActiveMs(state.activeFocus));   // v122: paused time left out
     }
   }
+  const paused = focusIsPaused(state.activeFocus);   // v122
+  document.getElementById('focus-overlay').classList.toggle('focus-paused', paused);
+  const pauseBtn = document.getElementById('focus-pause-btn');
+  if (pauseBtn) {
+    pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+    pauseBtn.classList.toggle('btn-primary', paused);
+    pauseBtn.setAttribute('aria-pressed', paused ? 'true' : 'false');
+  }
+  const pausedLine = document.getElementById('focus-paused-line');
+  if (pausedLine) pausedLine.hidden = !paused;
+  const tapLine = document.getElementById('focus-tap-line');
+  if (tapLine) tapLine.textContent = paused ? 'Lapses are off while paused' : 'Tap anywhere here when you notice your focus slipped';
 }
 
 function openFocusOverlay() {
@@ -2933,7 +3017,8 @@ function closeFocusOverlay() {
 // is stored. duration hours = (end - start)/3600000; lapse rate = lapses / hours.
 function focusSessHours(s) {
   const a = new Date(s.start).getTime(), b = new Date(s.end).getTime();
-  const h = (b - a) / 3600000;
+  const paused = (Number(s.pausedMin) > 0 ? Number(s.pausedMin) : 0) * 60000;   // v122: paused time doesn't count
+  const h = (b - a - paused) / 3600000;
   return (isFinite(h) && h > 0) ? h : 0;
 }
 function focusFmtRate(r) {
@@ -3241,7 +3326,7 @@ function renderFocusDetail(sess) {
     ${tile(hoursToHuman(hours) || '0m', 'duration')}
     ${tile(String(lapses), lapses === 1 ? 'lapse' : 'lapses')}
     ${tile(focusFmtRate(rate) + ' /hr', 'lapse rate')}
-  </div>`;
+  </div>${Number(sess.pausedMin) > 0 ? `<p class="focus-detail-note muted focus-paused-note">Paused ${escapeHtml(hoursToHuman(Number(sess.pausedMin) / 60) || '1m')} (not counted)</p>` : ''}`;
 
   // Timeline vs. older-session note vs. clean-session note. Array presence — NOT
   // count — decides: an empty array is a v47+ clean session; a missing array is
@@ -3252,7 +3337,9 @@ function renderFocusDetail(sess) {
   } else if (durMin < 1) {
     timeline = `<p class="focus-detail-note muted">Session too short to chart a timeline.</p>`;
   } else {
-    const chart = focusLapseTimelineSvg(sess.lapseOffsets, durMin);
+    // v122: lapse offsets count from the real start, so the axis is the real span when there were pauses
+    const spanMin = Number(sess.pausedMin) > 0 ? durMin + Number(sess.pausedMin) : durMin;
+    const chart = focusLapseTimelineSvg(sess.lapseOffsets, spanMin);
     const note = sess.lapseOffsets.length === 0
       ? `<p class="focus-detail-note clean">No lapses — clean session 🎯</p>` : '';
     timeline = `<div class="focus-scatter-head">Lapse timeline</div>${chart}${note}`;
@@ -8507,7 +8594,7 @@ function computeAllTimeTotals() {
 
   let focusHours = 0;
   for (const s of (state.focusSessions || [])) {
-    const h = (new Date(s.end).getTime() - new Date(s.start).getTime()) / 3600000;
+    const h = focusSessHours(s);   // v122: leaves out paused time
     if (h > 0) focusHours += h;
   }
 
@@ -11022,6 +11109,10 @@ async function supaPush(blob, at) {
 // hasn't seen.
 let _remoteVersion = null;     // updated_at of the cloud copy this device last read or wrote
 const SAFE_WRITE_TRIES = 4;
+// v122 (found by the pause checks): a pull that was sent before this device's write landed, and answered after it,
+// carries the older copy; merged three-way against the newer base it looked like the cloud had undone the write. Every
+// write or merge bumps _syncGen, and a pull merges only if nothing synced while it was out.
+let _syncGen = 0;
 
 function loadSyncBase() {
   try {
@@ -11030,16 +11121,21 @@ function loadSyncBase() {
   } catch { return null; }
 }
 function rememberSynced(blob, version) {
+  _syncGen++;
   _remoteVersion = version || null;
   try { localStorage.setItem(SYNC_BASE_KEY, JSON.stringify({ v: _remoteVersion, h: syncBaseOf(blob) })); }
   catch (e) { console.warn('Sync base not saved:', e); }
 }
-// Merge the cloud's copy into this device's, three-way, and remember the cloud copy as the new base.
-function mergeFromCloud(remote) {
+// Merge the cloud's copy into this device's, three-way, and remember the cloud copy as the new base. `gen` is
+// _syncGen from just before the pull: if anything synced since, this copy is older than what we know, so it's
+// dropped (returns false).
+function mergeFromCloud(remote, gen) {
+  if (gen !== undefined && gen !== _syncGen) return false;
   const b = loadSyncBase();
   state = mergeStates(state, remote.data || {}, b && b.h);
   saveStateLocalOnly();
   rememberSynced(remote.data || {}, remote.updated_at);
+  return true;
 }
 // Write only over the version this device last saw: 0 rows back = another device wrote since.
 async function supaWriteIf(blob, at, version) {
@@ -11067,7 +11163,9 @@ async function writeSafely() {
       const rows = await supaWriteIf(snap, at, tried);
       if (rows.length) { rememberSynced(snap, rows[0].updated_at || at); return { merged }; }
     }
+    const gen = _syncGen;
     const remote = await supaPull();
+    if (gen !== _syncGen) continue;                  // something synced while the pull was out: try again from there
     if (!remote) {                                   // no cloud copy yet: the first device writes it
       const snap = JSON.parse(JSON.stringify(state));
       rememberSynced(snap, await supaPush(snap));
@@ -11081,8 +11179,7 @@ async function writeSafely() {
       rememberSynced(snap, await supaPush(snap));
       return { merged };
     }
-    mergeFromCloud(remote);
-    merged = true;
+    if (mergeFromCloud(remote, gen)) merged = true;
   }
   throw new Error('Sync: the cloud copy kept changing during the write; trying again later');
 }
@@ -11172,6 +11269,7 @@ async function initialSync() {
   if (!navigator.onLine) { setSyncStatus('offline'); return; }
   try {
     setSyncStatus('saving');
+    const gen = _syncGen;
     const remote = await supaPull();
     if (!remote) {
       // No remote row yet — first device. Push local up.
@@ -11181,8 +11279,8 @@ async function initialSync() {
       // Both a local and a remote blob exist — MERGE instead of whole-blob
       // replace, so neither device's changes are lost. ensureShape (inside
       // mergeStates) applies schema migrations to the remote side too.
-      // v121: three-way against the cloud copy this device last saw.
-      mergeFromCloud(remote);
+      // v121: three-way against the cloud copy this device last saw (v122: unless something synced meanwhile).
+      mergeFromCloud(remote, gen);
       render();
       maybeShowMorningPopup();   // merged data may now hold today's wake_time -> close the popup
       // Push the merged truth up once so the cloud converges to it (v121: only over the copy just read).
@@ -11287,10 +11385,11 @@ async function pullOnReturn() {
   if (now - _lastReturnPull < RETURN_PULL_MIN_MS) return;
   _lastReturnPull = now;
   try {
+    const gen = _syncGen;
     const remote = await supaPull();
     if (!remote || !remote.data) return;
     if (_pendingPush || _syncTimer) return;   // v121: a save happened during the pull; its write merges instead
-    mergeFromCloud(remote);
+    if (!mergeFromCloud(remote, gen)) return; // v122: a write landed while this pull was out; this copy is older
     render();
     maybeShowMorningPopup();   // merged data may now hold today's wake_time -> close the popup
     setSyncStatus('synced');
@@ -12107,8 +12206,8 @@ function noteStartup() {
   if (_startupNoted) return;
   _startupNoted = true;
   noteOpen();
-  if (state.activeFocus && state.activeFocus.start) {
-    logQueued('focus_start', { focus_start: state.activeFocus.start });
+  if (state.activeFocus && state.activeFocus.start && !state.activeFocus.pausedAt) {   // v122: a paused one isn't running
+    logQueued('focus_start', { focus_start: focusNudgeKey(state.activeFocus) });
   }
 }
 
@@ -12196,9 +12295,9 @@ async function syncNow() {
     // Cancel scheduled/retry pushes; this does the write.
     if (_syncTimer)  { clearTimeout(_syncTimer);  _syncTimer = null; }
     if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
+    const gen = _syncGen;
     const remote = await supaPull();   // throws here -> state untouched
-    if (remote && remote.data) {
-      mergeFromCloud(remote);          // pull path: never bumps updated_at
+    if (remote && remote.data && mergeFromCloud(remote, gen)) {   // pull path: never bumps updated_at
       render();
       maybeShowMorningPopup();         // merged data may now hold today's wake_time -> close the popup
     }
@@ -12576,6 +12675,10 @@ document.getElementById('focus-undo-btn').addEventListener('click', e => {
 document.getElementById('focus-end-btn').addEventListener('click', e => {
   e.stopPropagation();
   endFocusSession();
+});
+document.getElementById('focus-pause-btn').addEventListener('click', e => {   // v122
+  e.stopPropagation();
+  toggleFocusPause();
 });
 document.getElementById('focus-discard-btn').addEventListener('click', e => {
   e.stopPropagation();
