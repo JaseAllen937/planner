@@ -145,7 +145,7 @@ const click = (page, id) => page.evaluate(i => document.getElementById(i).click(
   const kept = (Date.parse(s4.end) - Date.parse(s4.start)) / 60000;   // the sheet picks whole minutes
   check('saving it keeps the 12 minutes before the pause, none of the pause', kept > 11 && kept <= 12 && !s4.pauses, JSON.stringify(s4));
 
-  check('the app says v122', await page.evaluate(() => APP_VERSION === 'v122'));
+  check('the app is v122 or later', await page.evaluate(() => Number(APP_VERSION.slice(1)) >= 122));
   check('no page errors', errors.length === 0, errors.join(' | '));
   await browser.close();
   const failed = results.filter(r => !r).length;

@@ -57,6 +57,7 @@
       <h2 class="upcoming-h">Upcoming</h2>
       <button class="btn btn-primary" id="upcoming-add-btn">+ Add to-do</button>
     </div>
+    <div id="up-controls"></div>
     <div id="upcoming-wrap"></div>
   </section>
 
@@ -401,6 +402,11 @@
 <!-- Focus types bottom-sheet (v101) — add, rename, recolor, archive, restore. Never delete. -->
 <div class="modal vault-sheet-mode" id="focus-types-sheet" role="dialog" aria-modal="true" aria-label="Focus types">
   <div class="modal-panel" id="focus-types-panel"></div>
+</div>
+
+<!-- v123: "What were you doing?" — fills in untracked time, one gap at a time -->
+<div class="modal vault-sheet-mode" id="gap-sheet" role="dialog" aria-modal="true" aria-label="What were you doing?">
+  <div class="modal-panel gap-panel" id="gap-panel"></div>
 </div>
 
 <div class="modal" id="action-sheet" role="dialog" aria-modal="true">
@@ -896,7 +902,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v122';
+const APP_VERSION = 'v123';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -1456,6 +1462,8 @@ function ensureShape(s) {
   if (!Array.isArray(s.people)) s.people = [];
   if (!Array.isArray(s.contacts)) s.contacts = [];
   if (!Array.isArray(s.threads)) s.threads = [];
+  // v123: logged time (always-run guard; add-only, no seeding, no schema bump)
+  if (!Array.isArray(s.timeLog)) s.timeLog = [];
 
   // ---- v16: Person profiles. personNotes: { [personId]: {who,cares,approach} },
   // field-wise merged (mergePersonNotes, mirroring mergeVirtueNotes). Migrate the
@@ -1573,7 +1581,8 @@ function seedState() {
     people: [],
     contacts: [],
     threads: [],
-    personNotes: {}
+    personNotes: {},
+    timeLog: []              // v123: logged time
   };
 }
 
@@ -4158,6 +4167,7 @@ function renderThreeDayTimeline() {
   // Someday section AFTER the tab is laid out (visibility-safe, sleep-strip pattern).
   wrap.querySelectorAll('[data-next3]').forEach(el => {
     el.addEventListener('click', () => {
+      if (el.dataset.next3 === 'undated' && upView !== 'list') { upView = 'list'; renderUpcoming(); }   // v123: Someday lives in List
       switchTab('upcoming');
       if (el.dataset.next3 === 'undated') {
         requestAnimationFrame(() => requestAnimationFrame(scrollUpcomingToSomeday));
@@ -8513,7 +8523,8 @@ function _upcomingRowHtml(it) {
   `;
 }
 
-function renderUpcoming() {
+// v123: the old Upcoming list, now the List view (Someday and Overdue live here).
+function renderUpcomingList() {
   const wrap = document.getElementById('upcoming-wrap');
   if (!wrap) return;
 
@@ -8578,6 +8589,545 @@ function renderUpcoming() {
     });
   });
 }
+
+// ---------------- v123: Upcoming as a calendar (Nov 29) ----------------
+// Jase, Nov 29: "make my upcoming page built like google calendar. Make it to where it fills in the day and forces me
+// to track how my day is spent each time and more visual", then "I like the what were you doing thing because that
+// allows me to track my habits and better understand my time" and "guesses and I can adjust".
+// Day / 3 Day / Week on a 6 AM to 6 AM grid (a night belongs to the day it starts). What already happened fills itself
+// in: sleep, focus sessions, events, and the time he logs. What's ahead is the plan (dashed). Time nobody accounted
+// for is striped, and each time the app opens a sheet asks what he was doing in each gap of 15 minutes or more. His
+// answers are dated records (state.timeLog, merged by id like focus sessions) that the bots read. The bots' guesses
+// come from Supabase `time_guesses` and are never saved without his tap. Panels count hours; they never grade.
+const TIME_CATS = [
+  { id: 'school',   label: 'School',     color: '#3d7bf2' },
+  { id: 'business', label: 'Business',   color: '#2f9e66' },
+  { id: 'routine',  label: 'Routine',    color: '#169c8a' },
+  { id: 'meals',    label: 'Meals',      color: '#d99a1e' },
+  { id: 'family',   label: 'Family',     color: '#ef6c2b' },
+  { id: 'friends',  label: 'Friends',    color: '#e0468a' },
+  { id: 'exercise', label: 'Exercise',   color: '#6fa312' },
+  { id: 'phone',    label: 'Phone',      color: '#d23e57' },
+  { id: 'rest',     label: 'Rest / fun', color: '#8a5ce0' },
+  { id: 'travel',   label: 'Travel',     color: '#64748b' },
+  { id: 'errands',  label: 'Errands',    color: '#b8901a' },
+  { id: 'other',    label: 'Other',      color: '#6f7380' },
+  { id: 'unknown',  label: 'Unknown',    color: '#a9abb3' }
+];
+const TIME_CAT_IDS = TIME_CATS.map(c => c.id);
+const TIME_NOTE_MAX = 200;
+const TIME_ENTRY_MAX_H = 16;
+const UP_GAP_MIN = 15;              // a gap shorter than this is never asked about or striped
+const UP_DAY_H = 6;                 // the day runs 6 AM to 6 AM
+const UP_VIEWS = ['day', '3day', 'week', 'list'];
+const UP_VIEW_KEY = 'agendaai_up_view_v1';
+const UP_SINCE_KEY = 'agendaai_timelog_since_v1';   // per device: gaps before v123 first ran here are never asked
+const UP_SLEEP_COLOR = '#6f73e6';
+let upView = (() => { try { const v = localStorage.getItem(UP_VIEW_KEY); return UP_VIEWS.includes(v) ? v : 'day'; } catch { return 'day'; } })();
+let upDate = null;                  // the day the view is on (YYYY-MM-DD); null = the current day
+let upScrolledFor = null;           // the day the grid last scrolled to "now" for
+
+function timeCat(id) { return TIME_CATS.find(c => c.id === id) || TIME_CATS[TIME_CATS.length - 1]; }
+function timeLogLive() {
+  const tomb = (state.meta && state.meta.tombstones) || {};
+  return asArray(state.timeLog).filter(r => r && r.id && typeof r.start === 'string' && typeof r.end === 'string'
+    && !isTombstoned(tomb, 'timeLog', r));
+}
+function upNightDay(t = Date.now()) { const d = new Date(t); if (d.getHours() < UP_DAY_H) d.setDate(d.getDate() - 1); return ymd(d); }
+function upAt(date, hhmm) {
+  const d = parseYmd(date);
+  const [h, m] = String(hhmm || '').split(':').map(Number);
+  d.setHours(h || 0, m || 0, 0, 0);
+  return d.getTime();
+}
+function upDayStart(date) { return upAt(date, '06:00'); }
+function upDayEnd(date) { return upAt(addDays(date, 1), '06:00'); }
+function upHHMM(ms) { const d = new Date(ms); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); }
+function upClock(ms) { return fmt12(upHHMM(ms)); }
+function upLen(ms) { return hoursToHuman(Math.round(ms / 60000) / 60) || '0m'; }
+function upRange(a, b) { return `${upClock(a)} to ${upClock(b)}`; }
+function upSince() {
+  try {
+    let v = Number(localStorage.getItem(UP_SINCE_KEY));
+    if (!isFinite(v) || v <= 0) { v = Date.now(); localStorage.setItem(UP_SINCE_KEY, String(v)); }
+    return v;
+  } catch { return Date.now(); }
+}
+function upInk(hex) {
+  const n = parseInt(String(hex).slice(1), 16);
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 160 ? '#15161a' : '#ffffff';
+}
+
+// Sleep that falls in a day: the night before (bed on the day before, up on this day) and this night.
+function upSleepSpans(date) {
+  const ds = d => state.daily_state.find(x => x.date === d);
+  const span = (bedDay, wakeDay) => {
+    const b = ds(bedDay), w = ds(wakeDay);
+    const bed = b && b.bedtime, wake = w && w.wake_time;
+    if (!bed || !wake || !INBOX_HHMM.test(bed) || !INBOX_HHMM.test(wake)) return null;
+    const bedAt = minsSinceMidnight(bed) < UP_DAY_H * 60 ? upAt(wakeDay, bed) : upAt(bedDay, bed);
+    const wakeAt = upAt(wakeDay, wake);
+    if (!(wakeAt > bedAt) || wakeAt - bedAt > 16 * 3600000) return null;
+    return { start: bedAt, end: wakeAt, bed, wake };
+  };
+  return [span(addDays(date, -1), date), span(date, addDays(date, 1))].filter(Boolean);
+}
+// A focus session's working stretches: its pauses (v122) are left out, so paused time can be accounted for too.
+function upFocusPieces(start, end, pauses) {
+  const a = Date.parse(start), b = Date.parse(end);
+  if (!isFinite(a) || !isFinite(b) || b <= a) return [];
+  const ps = asArray(pauses).map(p => [Date.parse(p && p.from), Date.parse(p && p.to)])
+    .filter(([x, y]) => isFinite(x) && isFinite(y) && y > x).sort((p, q) => p[0] - q[0]);
+  const out = [];
+  let cur = a;
+  for (const [x, y] of ps) { if (x > cur) out.push([cur, Math.min(x, b)]); cur = Math.max(cur, y); }
+  if (cur < b) out.push([cur, b]);
+  return out;
+}
+
+// Everything in one day's window, as blocks. covers: counts as time accounted for (once it's past).
+function upSegments(date, nowMs = Date.now()) {
+  const ws = upDayStart(date), we = upDayEnd(date);
+  const segs = [];
+  const add = (s, e, seg) => { s = Math.max(s, ws); e = Math.min(e, we); if (e > s) segs.push(Object.assign({ start: s, end: e }, seg)); };
+  for (const sp of upSleepSpans(date)) {
+    add(sp.start, sp.end, { kind: 'sleep', label: 'Sleep', sub: `Bed ${fmt12(sp.bed)}, up ${fmt12(sp.wake)}`, color: UP_SLEEP_COLOR, covers: true });
+  }
+  for (const f of asArray(state.focusSessions)) {
+    if (!f || !f.start || !f.end) continue;
+    const label = focusTypeLabel(f.type) || 'Focus';
+    for (const [a, b] of upFocusPieces(f.start, f.end, f.pauses)) {
+      add(a, b, { kind: 'focus', label, sub: f.done || 'Focus session', color: focusTypeColorHex(f.type), covers: true, id: f.id });
+    }
+  }
+  const af = state.activeFocus;
+  if (af && af.start) {   // a session running now covers its time so far
+    const stop = af.pausedAt ? af.pausedAt : new Date(nowMs).toISOString();
+    for (const [a, b] of upFocusPieces(af.start, stop, af.pauses)) {
+      add(a, b, { kind: 'focus', label: focusTypeLabel(af.type) || 'Focus', sub: 'Running now', color: focusTypeColorHex(af.type), covers: true });
+    }
+  }
+  for (const r of timeLogLive()) {
+    const c = timeCat(r.cat);
+    add(Date.parse(r.start), Date.parse(r.end), { kind: 'entry', label: c.label, color: c.color, covers: true, id: r.id,
+      sub: r.note || (r.by && r.by !== 'jase' ? 'From the Hub' : '') });
+  }
+  for (const it of state.items) {
+    if (!it || !it.date || (it.date !== date && it.date !== addDays(date, 1))) continue;
+    if (!it.trackCompletion && it.time) {
+      const s = upAt(it.date, it.time), e = s + Math.max(15, Math.round((Number(it.duration) || 0) * 60)) * 60000;
+      const done = eventDone(it.id);
+      add(s, e, { kind: 'event', label: it.title || '', sub: done ? 'Done' : '', covers: true, id: it.id, prio: it.priority || 'normal', done });
+    } else if (it.trackCompletion && it.suggestTime && INBOX_HHMM.test(it.suggestTime)) {
+      const s = upAt(it.date, it.suggestTime), mins = Number(it.suggestMin) > 0 ? Number(it.suggestMin) : 60;
+      const done = state.completions.some(c => c.ref_id === it.id);
+      add(s, s + mins * 60000, { kind: 'plan', label: it.title || '', sub: done ? 'Done' : 'Suggested ' + fmt12(it.suggestTime),
+        color: '#3d7bf2', covers: false, id: it.id, done });
+    }
+  }
+  return segs;
+}
+
+// Untracked stretches of a day up to now: what no sleep, focus session, logged time or event covers.
+function upGaps(date, nowMs = Date.now()) {
+  const ws = upDayStart(date), end = Math.min(upDayEnd(date), nowMs);
+  if (end <= ws) return [];
+  const cov = upSegments(date, nowMs).filter(s => s.covers && s.start < end)
+    .map(s => [s.start, Math.min(s.end, end)]).sort((a, b) => a[0] - b[0]);
+  const gaps = [];
+  let cur = ws;
+  for (const [a, b] of cov) { if (a > cur) gaps.push([cur, a]); cur = Math.max(cur, b); }
+  if (cur < end) gaps.push([cur, end]);
+  return gaps.filter(([a, b]) => b - a >= UP_GAP_MIN * 60000).map(([a, b]) => ({ date, start: a, end: b }));
+}
+// What the sheet asks about: yesterday's and today's gaps, oldest first, only from the time v123 started here.
+function upAskQueue(nowMs = Date.now()) {
+  const since = upSince(), today = upNightDay(nowMs), out = [];
+  for (const d of [addDays(today, -1), today]) {
+    for (const g of upGaps(d, nowMs)) {
+      const s = Math.max(g.start, since);
+      if (g.end - s >= UP_GAP_MIN * 60000) out.push({ date: d, start: s, end: g.end });
+    }
+  }
+  return out;
+}
+
+// Where a day's time went so far: each minute goes to one thing (logged time, then focus, sleep, events), counted
+// in hours. No percentages, no targets.
+function upSoFar(date, nowMs = Date.now()) {
+  const ws = upDayStart(date), end = Math.min(upDayEnd(date), nowMs);
+  if (end <= ws) return null;
+  const rank = { entry: 0, focus: 1, sleep: 2, event: 3 };
+  const segs = upSegments(date, nowMs).filter(s => s.covers && s.start < end).sort((a, b) => rank[a.kind] - rank[b.kind]);
+  const since = upSince();
+  const pts = new Set([ws, end]);
+  for (const s of segs) { pts.add(Math.max(ws, s.start)); pts.add(Math.min(end, s.end)); }
+  const xs = [...pts].filter(x => x >= ws && x <= end).sort((a, b) => a - b);
+  const bar = [], totals = new Map();
+  let tracked = 0, open = 0;
+  for (let i = 0; i < xs.length - 1; i++) {
+    const a = xs[i], b = xs[i + 1];
+    if (b <= a) continue;
+    const s = segs.find(x => x.start <= a && x.end >= b);
+    const label = s ? (s.kind === 'event' ? 'Events' : s.label) : (b > since ? 'Untracked' : 'Not tracked yet');
+    const color = s ? (s.kind === 'event' ? '#ff2bd6' : s.color) : null;
+    if (s) tracked += b - a; else if (b > since) open += b - a;
+    const last = bar[bar.length - 1];
+    if (last && last.label === label) last.ms += b - a; else bar.push({ label, color, ms: b - a });
+    if (s) { const t = totals.get(label) || { label, color, ms: 0 }; t.ms += b - a; totals.set(label, t); }
+  }
+  return { bar, totals: [...totals.values()].sort((a, b) => b.ms - a.ms), tracked, open };
+}
+
+// Side-by-side lanes for overlapping blocks, like Google Calendar.
+function upLanes(blocks) {
+  const out = blocks.slice().sort((a, b) => a.start - b.start || b.end - a.end);
+  let cluster = [], clusterEnd = -Infinity;
+  const flush = () => {
+    const ends = [];
+    for (const s of cluster) {
+      let i = ends.findIndex(e => e <= s.start);
+      if (i < 0) { i = ends.length; ends.push(0); }
+      ends[i] = s.end; s.lane = i;
+    }
+    for (const s of cluster) s.lanes = ends.length;
+    cluster = [];
+  };
+  for (const s of out) {
+    if (s.start >= clusterEnd) { flush(); clusterEnd = -Infinity; }
+    cluster.push(s); clusterEnd = Math.max(clusterEnd, s.end);
+  }
+  flush();
+  return out;
+}
+
+function upViewDays() {
+  const anchor = upDate || upNightDay();
+  if (upView === 'day') return [anchor];
+  if (upView === '3day') return [anchor, addDays(anchor, 1), addDays(anchor, 2)];
+  const d = parseYmd(anchor);
+  const sun = addDays(anchor, -d.getDay());
+  return Array.from({ length: 7 }, (_, i) => addDays(sun, i));
+}
+function upTitle(days) {
+  const f = (s, o) => parseYmd(s).toLocaleDateString(undefined, o);
+  if (days.length === 1) return f(days[0], { weekday: 'long', month: 'short', day: 'numeric' });
+  const a = days[0], b = days[days.length - 1];
+  return `${f(a, { month: 'short', day: 'numeric' })} to ${f(b, parseYmd(a).getMonth() === parseYmd(b).getMonth() ? { day: 'numeric' } : { month: 'short', day: 'numeric' })}`;
+}
+
+function renderUpcomingControls() {
+  const el = document.getElementById('up-controls');
+  if (!el) return;
+  const views = [['day', 'Day'], ['3day', '3 Day'], ['week', 'Week'], ['month', 'Month'], ['list', 'List']];
+  const nav = upView === 'list' ? '' : `
+    <div class="up-nav">
+      <button type="button" class="up-today" data-up-act="today">Today</button>
+      <button type="button" class="up-arrow" data-up-act="prev" aria-label="Back"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg></button>
+      <button type="button" class="up-arrow" data-up-act="next" aria-label="Forward"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 5.5 16 12l-6.5 6.5"/></svg></button>
+      <span class="up-title">${escapeHtml(upTitle(upViewDays()))}</span>
+    </div>`;
+  el.innerHTML = `
+    <div class="up-views" role="tablist" aria-label="Upcoming view">
+      ${views.map(([v, l]) => `<button type="button" role="tab" class="up-view${upView === v ? ' on' : ''}" aria-selected="${upView === v}" data-up-view="${v}">${l}</button>`).join('')}
+    </div>${nav}`;
+}
+
+function upBlockHtml(b, hourPx, date) {
+  const ws = upDayStart(date);
+  const top = (b.start - ws) / 3600000 * hourPx;
+  const h = Math.max(16, (b.end - b.start) / 3600000 * hourPx - 2);
+  const w = 100 / (b.lanes || 1), left = w * (b.lane || 0);
+  const pos = `top:${top.toFixed(1)}px;height:${h.toFixed(1)}px;left:calc(${left}% + 2px);width:calc(${w}% - 4px)`;
+  const short = h < 30;
+  if (b.kind === 'gap') {
+    return `<button type="button" class="up-blk up-gap" style="${pos}" data-up-act="gap" data-date="${date}" data-start="${b.start}" data-end="${b.end}">
+      <span class="up-blk-t">${short ? 'Fill in' : 'What were you doing?'}</span>${short ? '' : `<span class="up-blk-s">${escapeHtml(upRange(b.start, b.end))} · ${upLen(b.end - b.start)}</span>`}</button>`;
+  }
+  const act = b.kind === 'entry' ? 'entry' : (b.kind === 'event' || b.kind === 'plan') ? 'item' : '';
+  const cls = ['up-blk', 'up-k-' + b.kind];
+  if (b.done) cls.push('up-done');
+  if (b.kind === 'event' && b.prio !== 'normal') cls.push('up-prio-' + b.prio);
+  const style = b.kind === 'event' ? pos
+    : b.kind === 'plan' ? `${pos};--c:${b.color}`
+    : `${pos};--c:${b.color};color:${upInk(b.color)}`;
+  const tag = act ? 'button' : 'div';
+  const attrs = act ? ` type="button" data-up-act="${act}" data-id="${escapeHtml(String(b.id || ''))}"` : '';
+  const prio = b.kind === 'event' && b.prio === 'high' ? '<span class="up-tag">High</span>' : b.kind === 'event' && b.prio === 'medium' ? '<span class="up-tag">Medium</span>' : '';
+  return `<${tag} class="${cls.join(' ')}" style="${style}"${attrs}>
+    <span class="up-blk-t">${escapeHtml(b.label)}${prio}</span>${short ? '' : `<span class="up-blk-s">${escapeHtml(b.sub || upRange(b.start, b.end))}</span>`}</${tag}>`;
+}
+
+function upColumnHtml(date, hourPx, nowMs) {
+  const since = upSince();
+  const blocks = upSegments(date, nowMs).map(s => Object.assign({}, s));
+  for (const g of upGaps(date, nowMs)) {
+    const s = Math.max(g.start, since);
+    if (g.end - s >= UP_GAP_MIN * 60000) blocks.push({ kind: 'gap', start: s, end: g.end });
+  }
+  const lines = Array.from({ length: 24 }, (_, i) => `<div class="up-line" style="top:${i * hourPx}px"></div>`).join('');
+  const ws = upDayStart(date), we = upDayEnd(date);
+  const now = nowMs >= ws && nowMs < we
+    ? `<div class="up-now" style="top:${((nowMs - ws) / 3600000 * hourPx).toFixed(1)}px"><span></span></div>` : '';
+  return `<div class="up-col${date === upNightDay(nowMs) ? ' is-today' : ''}" data-date="${date}">${lines}${upLanes(blocks).map(b => upBlockHtml(b, hourPx, date)).join('')}${now}</div>`;
+}
+
+function upAllDayChips(date) {
+  return state.items.filter(it => it && it.date === date && !it.time && !(it.trackCompletion && it.suggestTime)).map(it => {
+    const done = it.trackCompletion ? state.completions.some(c => c.ref_id === it.id) : eventDone(it.id);
+    const kind = it.trackCompletion ? 'todo' : 'event';
+    return `<button type="button" class="up-chip up-chip-${kind}${done ? ' up-done' : ''}" data-up-act="item" data-id="${escapeHtml(it.id)}">${escapeHtml(it.title || '')}</button>`;
+  }).join('');
+}
+
+function upSoFarHtml(date, nowMs) {
+  const sf = upSoFar(date, nowMs);
+  if (!sf) return '';
+  const bar = sf.bar.map(x => x.color
+    ? `<span style="flex:${x.ms};background:${x.color}" title="${escapeHtml(x.label)}"></span>`
+    : `<span class="up-bar-gap" style="flex:${x.ms}" title="${escapeHtml(x.label)}"></span>`).join('');
+  const legend = sf.totals.map(t => `<span><i style="background:${t.color}"></i>${escapeHtml(t.label)} ${upLen(t.ms)}</span>`).join('');
+  return `<div class="up-sofar">
+    <div class="up-sofar-head"><strong>${date === upNightDay(nowMs) ? 'Today so far' : 'That day'}</strong>
+      <span>${upLen(sf.tracked)} tracked${sf.open ? ` · <b>${upLen(sf.open)} to fill in</b>` : ''}</span></div>
+    <div class="up-bar">${bar}</div>
+    <div class="up-legend">${legend}</div>
+  </div>`;
+}
+
+function upWeekStripHtml(anchor, nowMs) {
+  const d = parseYmd(anchor), sun = addDays(anchor, -d.getDay()), today = upNightDay(nowMs);
+  return `<div class="up-strip">${Array.from({ length: 7 }, (_, i) => {
+    const day = addDays(sun, i), p = parseYmd(day);
+    const dot = state.items.some(it => it && it.date === day && !it.trackCompletion) ? '<i></i>' : '';
+    return `<button type="button" class="up-strip-day${day === anchor ? ' on' : ''}${day === today ? ' is-today' : ''}" data-up-act="day" data-date="${day}">
+      <span>${p.toLocaleDateString(undefined, { weekday: 'short' })}</span><b>${p.getDate()}</b>${dot}</button>`;
+  }).join('')}</div>`;
+}
+
+function renderUpcoming() {
+  const wrap = document.getElementById('upcoming-wrap');
+  if (!wrap) return;
+  renderUpcomingControls();
+  if (upView === 'list') { renderUpcomingList(); return; }
+  const nowMs = Date.now();
+  const days = upViewDays();
+  const hourPx = upView === 'day' ? 46 : 34;
+  const hours = Array.from({ length: 24 }, (_, i) => {
+    const h = (UP_DAY_H + i) % 24;
+    return `<span class="up-hour" style="top:${i * hourPx}px">${i ? fmt12(String(h).padStart(2, '0') + ':00') : ''}</span>`;
+  }).join('');
+  const head = days.length > 1 ? `<div class="up-head"><span></span>${days.map(d => {
+    const p = parseYmd(d);
+    return `<button type="button" class="up-dayhead${d === upNightDay(nowMs) ? ' is-today' : ''}" data-up-act="day" data-date="${d}">
+      <span>${p.toLocaleDateString(undefined, { weekday: 'short' })}</span><b>${p.getDate()}</b></button>`;
+  }).join('')}</div>` : '';
+  const allday = days.map(d => `<div class="up-allday-cell">${upAllDayChips(d)}</div>`).join('');
+  const hasAllDay = days.some(d => upAllDayChips(d));
+  wrap.innerHTML = `<div class="up-cal up-v-${upView}" style="--up-hour:${hourPx}px;--up-days:${days.length}">
+    ${upView === 'day' ? upWeekStripHtml(days[0], nowMs) : ''}
+    ${upView === 'day' ? upSoFarHtml(days[0], nowMs) : ''}
+    ${head}
+    ${hasAllDay ? `<div class="up-allday"><span class="up-allday-label">No time</span>${allday}</div>` : ''}
+    <div class="up-scroll"><div class="up-grid" style="height:${24 * hourPx}px">
+      <div class="up-hours">${hours}</div>
+      ${days.map(d => upColumnHtml(d, hourPx, nowMs)).join('')}
+    </div></div>
+  </div>`;
+  const key = upView + '|' + days[0];
+  if (upScrolledFor !== key && document.getElementById('tab-upcoming').classList.contains('active')) {
+    upScrolledFor = key;
+    const sc = wrap.querySelector('.up-scroll');
+    const today = days.includes(upNightDay(nowMs));
+    const at = today ? (nowMs - upDayStart(upNightDay(nowMs))) / 3600000 * hourPx - 160 : 2 * hourPx;
+    if (sc) sc.scrollTop = Math.max(0, at);
+  }
+}
+
+function upCalendarClick(e) {
+  const el = e.target.closest('[data-up-act],[data-up-view]');
+  if (!el) return;
+  if (el.dataset.upView) {
+    const v = el.dataset.upView;
+    if (v === 'month') { switchTab('calendar'); return; }
+    upView = v; upScrolledFor = null;
+    try { localStorage.setItem(UP_VIEW_KEY, v); } catch {}
+    renderUpcoming();
+    return;
+  }
+  const act = el.dataset.upAct, step = upView === 'week' ? 7 : upView === '3day' ? 3 : 1;
+  if (act === 'today') { upDate = null; upScrolledFor = null; renderUpcoming(); }
+  else if (act === 'prev' || act === 'next') { upDate = addDays(upDate || upNightDay(), act === 'prev' ? -step : step); upScrolledFor = null; renderUpcoming(); }
+  else if (act === 'day') { upDate = el.dataset.date === upNightDay() ? null : el.dataset.date; upView = 'day'; upScrolledFor = null; try { localStorage.setItem(UP_VIEW_KEY, 'day'); } catch {} renderUpcoming(); }
+  else if (act === 'item') openActionSheet('item', el.dataset.id);
+  else if (act === 'entry') openGapSheet({ mode: 'edit', entryId: el.dataset.id });
+  else if (act === 'gap') openGapSheet({ mode: 'gap', gap: { date: el.dataset.date, start: Number(el.dataset.start), end: Number(el.dataset.end) } });
+}
+
+// ---- The fill-in sheet: "What were you doing?" ----
+let gapState = null;          // { mode: 'gap'|'edit', gap, entryId, cat, note, splitAt, guessId, n }
+let gapSnoozed = false;       // "Not now": hidden until the app is opened again
+let _timeGuesses = [];        // from Supabase time_guesses; memory only
+let _guessAt = 0, _guessOff = false;
+
+function upGuessFor(gap) {
+  let best = null, bestMs = 0;
+  for (const g of _timeGuesses) {
+    const a = Date.parse(g.start_at), b = Date.parse(g.end_at);
+    if (!isFinite(a) || !isFinite(b)) continue;
+    const ov = Math.min(b, gap.end) - Math.max(a, gap.start);
+    if (ov > bestMs && ov >= 0.5 * Math.min(b - a, gap.end - gap.start)) { best = g; bestMs = ov; }
+  }
+  return best;
+}
+async function fetchTimeGuesses(force) {
+  if (_guessOff || !getSession() || !supaConfigured() || !navigator.onLine) return;
+  if (!force && Date.now() - _guessAt < 60 * 1000) return;
+  _guessAt = Date.now();
+  try {
+    const since = new Date(Date.now() - 2 * 86400000).toISOString();
+    const r = await supaFetch('/time_guesses?select=id,start_at,end_at,cat,note,why&end_at=gte.' + encodeURIComponent(since)
+      + '&order=start_at.asc&limit=200', { method: 'GET' });
+    const rows = await r.json();
+    if (Array.isArray(rows)) _timeGuesses = rows.filter(g => g && TIME_CAT_IDS.includes(g.cat) && g.cat !== 'unknown');
+    if (gapState && document.getElementById('gap-sheet').classList.contains('open')) renderGapSheet();
+  } catch (e) {
+    if (/-> (400|404)/.test(String(e && e.message))) _guessOff = true;   // no time_guesses table yet: off for this session
+    else console.warn('time_guesses fetch failed:', e);
+  }
+}
+
+function openGapSheet(opts) {
+  const sheet = document.getElementById('gap-sheet');
+  if (!sheet) return;
+  if (opts.mode === 'edit') {
+    const r = timeLogLive().find(x => x.id === opts.entryId);
+    if (!r) return;
+    gapState = { mode: 'edit', entryId: r.id, gap: { date: upNightDay(Date.parse(r.start)), start: Date.parse(r.start), end: Date.parse(r.end) },
+      cat: r.cat, note: r.note || '', splitAt: null, n: 0 };
+  } else {
+    // A gap still going on when the sheet opens runs to whenever he answers ("6:15 PM to now").
+    const live = opts.gap.end >= Date.now() - 60 * 1000;
+    gapState = { mode: 'gap', gap: Object.assign({}, opts.gap, { live }), cat: null, note: '', splitAt: null, n: opts.n || upAskQueue().length };
+  }
+  renderGapSheet();
+  sheet.classList.add('open');
+  fetchTimeGuesses();
+}
+function closeGapSheet(snooze) {
+  const sheet = document.getElementById('gap-sheet');
+  if (sheet) sheet.classList.remove('open');
+  if (snooze && gapState && gapState.mode === 'gap') gapSnoozed = true;
+  gapState = null;
+}
+function renderGapSheet() {
+  const panel = document.getElementById('gap-panel');
+  if (!panel || !gapState) return;
+  const g = gapState.gap, edit = gapState.mode === 'edit';
+  const today = upNightDay();
+  const dayWord = g.date === today ? '' : g.date === addDays(today, -1) ? 'Yesterday, ' : parseYmd(g.date).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) + ', ';
+  const end = gapState.splitAt || (g.live ? Date.now() : g.end);
+  const rangeText = gapState.splitAt || !g.live ? upRange(g.start, end) : `${upClock(g.start)} to now`;
+  const guess = edit ? null : upGuessFor(g);
+  const splits = [];
+  for (let t = g.start + 15 * 60000; t <= g.end - 15 * 60000; t += 15 * 60000) splits.push(t);
+  panel.innerHTML = `
+    <div class="gap-top"><span class="gap-count">${edit ? 'LOGGED TIME' : `GAP 1 OF ${Math.max(1, gapState.n)}`}</span>
+      <span class="gap-since">${edit ? 'Change it or delete it' : 'Since you last opened AgendaAI'}</span></div>
+    <h2>What were you doing?</h2>
+    <div class="gap-range">${escapeHtml(dayWord + rangeText)} · ${upLen(end - g.start)}</div>
+    ${guess ? `<button type="button" class="gap-guess" data-gap-act="guess" data-id="${escapeHtml(String(guess.id))}">
+      <span class="gap-guess-yes">Yes, ${escapeHtml(timeCat(guess.cat).label)}${guess.note ? ': ' + escapeHtml(guess.note) : ''}</span>
+      ${guess.why ? `<span class="gap-guess-why">${escapeHtml(guess.why)}</span>` : ''}</button>` : ''}
+    <div class="gap-cats">${TIME_CATS.filter(c => c.id !== 'unknown').map(c => `
+      <button type="button" class="gap-cat${gapState.cat === c.id ? ' on' : ''}" style="--c:${c.color}" data-gap-act="cat" data-cat="${c.id}" aria-pressed="${gapState.cat === c.id}">
+        <i></i><span>${c.label}</span></button>`).join('')}</div>
+    <label class="gap-note-label" for="gap-note">A few words, if you want</label>
+    <input id="gap-note" class="gap-note" maxlength="${TIME_NOTE_MAX}" placeholder="e.g. drove to Kai's, watched the game" value="${escapeHtml(gapState.note || '')}">
+    ${!edit && splits.length ? `<div class="gap-split">
+      <label for="gap-split-at">${gapState.splitAt ? 'This part ends at' : 'Did two things?'}</label>
+      <select id="gap-split-at"><option value="">${gapState.splitAt ? 'Whole gap' : 'Split it'}</option>
+        ${splits.map(t => `<option value="${t}"${gapState.splitAt === t ? ' selected' : ''}>${escapeHtml(upClock(t))}</option>`).join('')}</select></div>` : ''}
+    <div class="gap-actions">
+      <button type="button" class="btn btn-primary gap-save" data-gap-act="save"${gapState.cat ? '' : ' disabled'}>${gapState.cat ? (edit ? 'Save' : 'Save') : 'Pick one'}</button>
+      ${edit ? '<button type="button" class="btn gap-del" data-gap-act="delete">Delete</button>' : '<button type="button" class="btn" data-gap-act="later">Not now</button>'}
+    </div>
+    ${edit ? '<button type="button" class="gap-link" data-gap-act="cancel">Cancel</button>'
+      : '<button type="button" class="gap-link" data-gap-act="unknown">I don\'t remember (saved as Unknown)</button>'}`;
+}
+function upSaveTime(cat, note, guessId) {
+  if (!gapState || !TIME_CAT_IDS.includes(cat)) return;
+  if (!Array.isArray(state.timeLog)) state.timeLog = [];
+  const clean = String(note || '').trim().slice(0, TIME_NOTE_MAX);
+  if (gapState.mode === 'edit') {
+    const r = state.timeLog.find(x => x && x.id === gapState.entryId);
+    if (r) { r.cat = cat; r.note = clean; r.updatedAt = nowIso(); }
+  } else {
+    const g = gapState.gap, end = gapState.splitAt || (g.live ? Math.max(g.end, Date.now()) : g.end);
+    const rec = { id: uuid(), start: new Date(g.start).toISOString(), end: new Date(end).toISOString(), cat, note: clean, by: 'jase', createdAt: nowIso() };
+    if (guessId) rec.guess = String(guessId);
+    state.timeLog.push(rec);
+  }
+  saveState();
+  const wasGap = gapState.mode === 'gap';
+  closeGapSheet(false);
+  render();
+  if (wasGap) maybeAskGaps(true);
+}
+function upDeleteTime() {
+  if (!gapState || gapState.mode !== 'edit') return;
+  tombstone('timeLog', gapState.entryId);
+  state.timeLog = asArray(state.timeLog).filter(x => !x || x.id !== gapState.entryId);
+  saveState();
+  closeGapSheet(false);
+  render();
+}
+function gapSheetClick(e) {
+  if (e.target.id === 'gap-sheet') { closeGapSheet(true); return; }   // backdrop: same as Not now
+  const el = e.target.closest('[data-gap-act]');
+  if (!el || !gapState) return;
+  const noteEl = document.getElementById('gap-note');
+  if (noteEl) gapState.note = noteEl.value;
+  const act = el.dataset.gapAct;
+  if (act === 'cat') { gapState.cat = el.dataset.cat; renderGapSheet(); }
+  else if (act === 'save') { if (gapState.cat) upSaveTime(gapState.cat, gapState.note); }
+  else if (act === 'guess') { const gs = _timeGuesses.find(x => String(x.id) === el.dataset.id); if (gs) upSaveTime(gs.cat, gs.note || gapState.note, gs.id); }
+  else if (act === 'unknown') upSaveTime('unknown', gapState.note);
+  else if (act === 'later') closeGapSheet(true);
+  else if (act === 'cancel') closeGapSheet(false);
+  else if (act === 'delete') upDeleteTime();
+}
+function gapSheetChange(e) {
+  if (e.target.id !== 'gap-split-at' || !gapState) return;
+  const noteEl = document.getElementById('gap-note');
+  if (noteEl) gapState.note = noteEl.value;
+  const v = Number(e.target.value);
+  gapState.splitAt = v > gapState.gap.start && v < gapState.gap.end ? v : null;
+  renderGapSheet();
+}
+
+// Each time the app opens: ask about the gaps. Never over another sheet, the morning log, or a running session.
+function maybeAskGaps(afterSave) {
+  const sheet = document.getElementById('gap-sheet');
+  if (!sheet || (gapSnoozed && !afterSave) || sheet.classList.contains('open')) return;
+  if (document.querySelector('.modal.open')) return;
+  if (state.activeFocus && state.activeFocus.start && !state.activeFocus.pausedAt) return;
+  if (typeof shouldShowMorningPopup === 'function' && shouldShowMorningPopup() && morningDismissedFor !== todayDate()) return;
+  const q = upAskQueue();
+  if (!q.length) return;
+  openGapSheet({ mode: 'gap', gap: q[0], n: q.length });
+}
+function upOnOpen() {
+  if (document.hidden) return;
+  gapSnoozed = false;
+  fetchTimeGuesses(true);
+  setTimeout(() => maybeAskGaps(false), 2500);   // after the pull and the inbox have had a moment
+}
+document.addEventListener('visibilitychange', upOnOpen);
+setInterval(() => {
+  if (document.visibilityState === 'visible' && document.getElementById('tab-upcoming').classList.contains('active') && upView !== 'list') renderUpcoming();
+}, 60 * 1000);
 
 // ---------------- All-time history ----------------
 // A LIVE, read-only view of stored data at the bottom of the Stats tab.
@@ -10622,7 +11172,10 @@ const MERGE_COLLECTIONS = [
   { key: 'weeklyReviews',  get: s => s.weeklyReviews,  set: (s, v) => { s.weeklyReviews = v; } },
   { key: 'people',   get: s => s.people,   set: (s, v) => { s.people = v; } },
   { key: 'contacts', get: s => s.contacts, set: (s, v) => { s.contacts = v; } },
-  { key: 'threads',  get: s => s.threads,  set: (s, v) => { s.threads = v; } }
+  { key: 'threads',  get: s => s.threads,  set: (s, v) => { s.threads = v; } },
+  // v123: time he logged in the "What were you doing?" sheet (and the Hub's). Union by id + tombstones, so an
+  // answer on one device is never lost and a delete stays deleted.
+  { key: 'timeLog',  get: s => s.timeLog,  set: (s, v) => { s.timeLog = v; } }
 ];
 
 function blobUpdatedAt(s) {
@@ -11137,6 +11690,21 @@ function mergeFromCloud(remote, gen) {
   rememberSynced(remote.data || {}, remote.updated_at);
   return true;
 }
+// v123 (Nov 24, Jase: "is there a log to see why it deleted"): every save this device lands in the cloud is logged in
+// app_events as 'save' with "<app version>|<updated_at>", so the bots can name the device and version that wrote any
+// copy. A copy with no save row was written by a version older than v123, which is the answer too.
+// Never queued: before the v123 SQL runs, the server turns 'save' away, and a queued one would hold up the block
+// check stamps behind it. A refusal turns save stamps off until the app is reloaded.
+let _saveStampOff = false;
+function noteSave(version) {
+  if (!version || _saveStampOff || !getSession() || !supaConfigured() || !navigator.onLine) return;
+  const body = { kind: 'save', device: matchMedia('(pointer: coarse)').matches ? 'phone' : 'computer', page: 'agenda',
+    focus_start: null, ref: (APP_VERSION + '|' + version).slice(0, 100), for_date: null };
+  try {
+    supaFetch('/app_events', { method: 'POST', headers: { Prefer: 'return=minimal' }, body: JSON.stringify(body) })
+      .catch(e => { if (/-> (400|403|422)/.test(String(e && e.message))) _saveStampOff = true; });
+  } catch (e) { /* a missed stamp only means the bots can't name this save */ }
+}
 // Write only over the version this device last saw: 0 rows back = another device wrote since.
 async function supaWriteIf(blob, at, version) {
   const session = getSession();
@@ -11161,7 +11729,7 @@ async function writeSafely() {
       const snap = JSON.parse(JSON.stringify(state));
       const at = nowIso();
       const rows = await supaWriteIf(snap, at, tried);
-      if (rows.length) { rememberSynced(snap, rows[0].updated_at || at); return { merged }; }
+      if (rows.length) { rememberSynced(snap, rows[0].updated_at || at); noteSave(_remoteVersion); return { merged }; }
     }
     const gen = _syncGen;
     const remote = await supaPull();
@@ -11169,6 +11737,7 @@ async function writeSafely() {
     if (!remote) {                                   // no cloud copy yet: the first device writes it
       const snap = JSON.parse(JSON.stringify(state));
       rememberSynced(snap, await supaPush(snap));
+      noteSave(_remoteVersion);
       return { merged };
     }
     if (tried && remote.updated_at === tried) {
@@ -11177,6 +11746,7 @@ async function writeSafely() {
       console.warn('Sync: the conditional write was refused; writing over the unchanged cloud copy');
       const snap = JSON.parse(JSON.stringify(state));
       rememberSynced(snap, await supaPush(snap));
+      noteSave(_remoteVersion);
       return { merged };
     }
     if (mergeFromCloud(remote, gen)) merged = true;
@@ -11444,7 +12014,9 @@ const INBOX_V104_OPS = ['edit_item', 'delete_item', 'uncomplete_item', 'uncheck_
   'restore_item', 'restore_block', 'restore_focus_session',
   // v110: People and the Sunday review from the Hub
   'add_person', 'edit_person', 'delete_person', 'log_contact', 'edit_contact', 'delete_contact',
-  'restore_contact', 'set_review', 'delete_review'];
+  'restore_contact', 'set_review', 'delete_review',
+  // v123: logged time from the Hub
+  'log_time', 'delete_time'];
 // v110: rows sent together share created_at, so a new person goes in before the
 // conversation logged with them, and removing a person waits for their
 // conversations to go first (Undo sends both at once).
@@ -11980,6 +12552,40 @@ function applyInboxRow(row) {
     return done(null, true);
   }
 
+  // ---- v123: time the Hub logs for him ("watched the game with Kai 6 to 9"), and taking it back ----
+  if (row.op === 'log_time') {
+    if (!Array.isArray(state.timeLog)) state.timeLog = [];
+    if (state.timeLog.some(x => x && x.id === row.op_id)) return done('already present');
+    if (tomb['timeLog:' + row.op_id]) return done('deleted in app');
+    const a = Date.parse(p.start), b = Date.parse(p.end);
+    if (!isFinite(a) || !isFinite(b) || b <= a) return reject('invalid times');
+    if (b - a > TIME_ENTRY_MAX_H * 3600000) return reject('longer than ' + TIME_ENTRY_MAX_H + ' hours');
+    if (b > Date.now() + 5 * 60000) return reject('ends in the future');
+    if (a < Date.now() - 8 * 86400000) return reject('older than 8 days');
+    if (!TIME_CAT_IDS.includes(p.cat)) return reject('unknown category');
+    const note = inboxText(p.note == null ? '' : p.note, TIME_NOTE_MAX);
+    if (note === null) return reject('note too long');
+    // replaces: a change from the Hub (edit_time) swaps one entry for its changed copy in one step, so the old one
+    // never blocks the new one and one Undo swaps them back.
+    const rep = p.replaces ? timeLogLive().find(x => x.id === p.replaces) : null;
+    if (p.replaces && !rep) return reject('the time it changes is gone');
+    if (timeLogLive().some(x => x !== rep && Date.parse(x.start) < b && Date.parse(x.end) > a)) return reject('time already filled in');
+    state.timeLog.push({ id: row.op_id, start: new Date(a).toISOString(), end: new Date(b).toISOString(), cat: p.cat,
+      note: note || '', by: typeof row.source === 'string' && row.source ? row.source : 'hub', createdAt: createdAt.toISOString() });
+    if (rep) {
+      tombstone('timeLog', rep.id);
+      state.timeLog = state.timeLog.filter(x => !x || x.id !== rep.id);
+    }
+    return done(null, true);
+  }
+  if (row.op === 'delete_time') {
+    const rec = timeLogLive().find(x => x.id === p.entry_id);
+    if (!rec) return done('already deleted');
+    tombstone('timeLog', rec.id);
+    state.timeLog = asArray(state.timeLog).filter(x => !x || x.id !== rec.id);
+    return done(null, true);
+  }
+
   return reject('unknown op');
 }
 
@@ -12470,6 +13076,12 @@ document.getElementById('upcoming-add-btn').addEventListener('click', () => {
   // Reuse the existing add flow but default the type to To-do for this tab.
   openAddModalForDate(todayDate());
 });
+// v123: the calendar and the fill-in sheet
+document.getElementById('up-controls').addEventListener('click', upCalendarClick);
+document.getElementById('upcoming-wrap').addEventListener('click', upCalendarClick);
+document.getElementById('gap-sheet').addEventListener('click', gapSheetClick);
+document.getElementById('gap-sheet').addEventListener('change', gapSheetChange);
+setInterval(() => { if (document.visibilityState === 'visible') maybeAskGaps(false); }, 60 * 1000);
 
 // Off-track chip: one-tap +1 with a quick visual pulse.
 document.getElementById('off-track-chip').addEventListener('click', incrementOffTrackCount);
@@ -12833,6 +13445,7 @@ if (getSession() && supaConfigured()) {
 } else {
   noteStartup();   // app events: no-op without a session or sync config
 }
+upOnOpen();   // v123: ask about untracked time (after the pull, the inbox and the morning log)
 
 // Poll once a minute so the morning popup fires even if the app was
 // opened before 7am and left open.
