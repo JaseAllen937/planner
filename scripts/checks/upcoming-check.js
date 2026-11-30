@@ -81,7 +81,7 @@ const sheetText = page => page.$eval('#gap-panel', e => e.textContent.replace(/\
   check('the day runs 6 AM to 6 AM', (await page.evaluate(() => [new Date(upDayStart('2026-11-29')).getHours(), new Date(upDayEnd('2026-11-29')).getDate()])).join() === '6,30');
   const blocks = await page.$$eval('.up-col .up-blk', b => b.map(x => [x.className, x.textContent.replace(/\s+/g, ' ').trim()]));
   const has = (cls, txt) => blocks.some(([c, t]) => c.includes(cls) && t.includes(txt));
-  check('sleep fills in from the sleep log', has('up-k-sleep', 'Bed 1:50am, up 9:14am'), JSON.stringify(blocks));
+  check('sleep fills in from the sleep log, with the whole night', has('up-k-sleep', '7h 24m · bed 1:50am, up 9:14am'), JSON.stringify(blocks));
   check('a focus session fills in as its type, with what got done', has('up-k-focus', 'School') && has('up-k-focus', 'CSCI ch 6-7'));
   check('an event shows as a must, glowing, with its priority', has('up-k-event', 'Calc final') && has('up-k-event', 'High'));
   check('logged time shows as its category with his words', has('up-k-entry', 'Family') && has('up-k-entry', 'leftovers'));
@@ -90,8 +90,8 @@ const sheetText = page => page.$eval('#gap-panel', e => e.textContent.replace(/\
   check('things with no time sit in the No time row', (await page.$$eval('.up-allday .up-chip', b => b.map(x => x.textContent))).join('|') === 'Virginia trip|List Calc weak spots');
   check('the now line is drawn on today', await page.$('.up-col.is-today .up-now') !== null);
   const sofar = await page.$eval('.up-sofar', e => e.textContent.replace(/\s+/g, ' '));
-  check('today so far counts hours: tracked and to fill in', sofar.includes('7h 44m tracked') && sofar.includes('5h 47m to fill in'), sofar);
-  check('the legend lists where time went', sofar.includes('Sleep 3h 14m') && sofar.includes('School 1h 30m') && sofar.includes('Family 1h 30m') && sofar.includes('Events 1h 30m'), sofar);
+  check('today so far counts hours: tracked and to fill in', sofar.includes('11h 54m tracked') && sofar.includes('5h 47m to fill in'), sofar);
+  check('the legend counts the whole night on the morning he woke up', sofar.includes('Sleep 7h 24m') && sofar.includes('School 1h 30m') && sofar.includes('Family 1h 30m') && sofar.includes('Events 1h 30m'), sofar);
   check('time before v123 started here is not counted as to fill in', await page.evaluate(() => {
     const k = UP_SINCE_KEY, was = localStorage.getItem(k);
     localStorage.setItem(k, String(Date.now()));
@@ -120,11 +120,22 @@ const sheetText = page => page.$eval('#gap-panel', e => e.textContent.replace(/\
     const d = '2026-11-20', keepD = state.daily_state, keepF = state.focusSessions;
     state.daily_state = keepD.filter(x => x.date !== d && x.date !== '2026-11-21').concat([{ date: d, bedtime: '23:00' }, { date: '2026-11-21', wake_time: '07:00' }]);
     state.focusSessions = asArray(keepF).concat([{ id: 'fz', type: 'school', start: new Date(d + 'T23:00:00').toISOString(), end: new Date('2026-11-21T00:00:00').toISOString() }]);
-    const r = upSoFar(d);
+    const r = upSoFar('2026-11-21');   // the night counts on the morning he woke up
     state.daily_state = keepD; state.focusSessions = keepF;
     const sleep = r.totals.find(t => t.label === 'Sleep');
-    return !!sleep && sleep.ms === 6 * 3600000;
+    return !!sleep && sleep.ms === 7 * 3600000;
   }));
+  check('the day before ends at that bedtime: its hours leave that night out', await page.evaluate(() => {
+    const sf = upSoFar('2026-11-28', Date.now());
+    const total = sf.bar.reduce((n, x) => n + x.ms, 0);
+    return total === Date.parse(new Date('2026-11-29T01:50:00').toISOString()) - upDayStart('2026-11-28')
+      && !sf.totals.some(x => x.label === 'Sleep');
+  }));
+  check('that night still draws on the day before, marked as counting on the morning', await page.evaluate(() =>
+    upSegments('2026-11-28').some(s => s.kind === 'sleep' && s.sub === 'Bed 1:50am · counts on Sun'
+      && s.start === Date.parse(new Date('2026-11-29T01:50:00').toISOString()) && s.end === upDayEnd('2026-11-28'))));
+  check('the night is still time accounted for, so it is never asked about', await page.evaluate(() =>
+    !upGaps('2026-11-28', Date.now()).some(g => g.end > Date.parse(new Date('2026-11-29T01:50:00').toISOString()))));
   check('no percentages anywhere on the calendar', !(await page.$eval('#tab-upcoming', e => e.textContent)).includes('%'));
   check('gaps before v123 started here are not asked (from 8 AM)', JSON.stringify(await gaps(page)) === JSON.stringify([['09:14', '11:30'], ['13:00', '14:00'], ['17:00', '19:30']]), JSON.stringify(await gaps(page)));
 
@@ -270,7 +281,7 @@ const sheetText = page => page.$eval('#gap-panel', e => e.textContent.replace(/\
     payload: { start: new Date('2026-11-27T18:00:00').toISOString(), end: new Date('2026-11-27T19:00:00').toISOString(), cat: 'school' } });
   await page.evaluate(() => { _inboxRunning = false; return applyAgentInbox(); });
   check('time an older copy turned away as unknown gets applied now', await page.evaluate(() => timeLogLive().some(x => x.id === '55555555-5555-4555-8555-555555555555')));
-  check('the app says v123', await page.evaluate(() => APP_VERSION === 'v123'));
+  check('the app says v124', await page.evaluate(() => APP_VERSION === 'v124'));
 
   // which device and version wrote each save
   net.events.length = 0;
@@ -278,7 +289,7 @@ const sheetText = page => page.$eval('#gap-panel', e => e.textContent.replace(/\
   await page.clock.runFor(4000);
   for (let i = 0; i < 30 && !net.events.some(e => e.kind === 'save'); i++) await new Promise(r => setTimeout(r, 100));
   const saves = net.events.filter(e => e.kind === 'save');
-  check('each save is logged with the app version and the copy it wrote', saves.length >= 1 && /^v123\|\d{4}-\d\d-\d\dT/.test(saves[saves.length - 1].ref) && ['phone', 'computer'].includes(saves[0].device), JSON.stringify(net.events));
+  check('each save is logged with the app version and the copy it wrote', saves.length >= 1 && /^v124\|\d{4}-\d\d-\d\dT/.test(saves[saves.length - 1].ref) && ['phone', 'computer'].includes(saves[0].device), JSON.stringify(net.events));
 
   // no guesses table yet: no errors, just no guesses
   const net2 = Object.assign({}, net, { guessStatus: 404, guessGets: 0, events: [], inbox: [], patches: [], retry: [] });

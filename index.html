@@ -902,7 +902,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v123';
+const APP_VERSION = 'v124';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -8659,7 +8659,8 @@ function upInk(hex) {
   return (0.299 * r + 0.587 * g + 0.114 * b) > 160 ? '#15161a' : '#ffffff';
 }
 
-// Sleep that falls in a day: the night before (bed on the day before, up on this day) and this night.
+// Sleep that falls in a day: the night before (bed on the day before, up on this day; ends: 'here') and this night
+// (ends: 'next'). Nov 29, Jase ("is this messed up my sleep is wrong"): a whole night counts on the morning he woke up.
 function upSleepSpans(date) {
   const ds = d => state.daily_state.find(x => x.date === d);
   const span = (bedDay, wakeDay) => {
@@ -8671,7 +8672,15 @@ function upSleepSpans(date) {
     if (!(wakeAt > bedAt) || wakeAt - bedAt > 16 * 3600000) return null;
     return { start: bedAt, end: wakeAt, bed, wake };
   };
-  return [span(addDays(date, -1), date), span(date, addDays(date, 1))].filter(Boolean);
+  const before = span(addDays(date, -1), date), after = span(date, addDays(date, 1));
+  return [before && Object.assign(before, { ends: 'here' }), after && Object.assign(after, { ends: 'next' })].filter(Boolean);
+}
+// The stretch a day's hours count over: from last night's bedtime (the whole night counts on the morning he woke up)
+// to tonight's bedtime (that night counts on tomorrow). The calendar still draws 6 AM to 6 AM.
+function upCountRange(date) {
+  const spans = upSleepSpans(date);
+  const here = spans.find(s => s.ends === 'here'), next = spans.find(s => s.ends === 'next');
+  return { start: here ? Math.min(here.start, upDayStart(date)) : upDayStart(date), end: next ? next.start : upDayEnd(date) };
 }
 // A focus session's working stretches: its pauses (v122) are left out, so paused time can be accounted for too.
 function upFocusPieces(start, end, pauses) {
@@ -8687,12 +8696,14 @@ function upFocusPieces(start, end, pauses) {
 }
 
 // Everything in one day's window, as blocks. covers: counts as time accounted for (once it's past).
-function upSegments(date, nowMs = Date.now()) {
-  const ws = upDayStart(date), we = upDayEnd(date);
+function upSegments(date, nowMs = Date.now(), range = null) {
+  const ws = range ? range.start : upDayStart(date), we = range ? range.end : upDayEnd(date);
   const segs = [];
   const add = (s, e, seg) => { s = Math.max(s, ws); e = Math.min(e, we); if (e > s) segs.push(Object.assign({ start: s, end: e }, seg)); };
   for (const sp of upSleepSpans(date)) {
-    add(sp.start, sp.end, { kind: 'sleep', label: 'Sleep', sub: `Bed ${fmt12(sp.bed)}, up ${fmt12(sp.wake)}`, color: UP_SLEEP_COLOR, covers: true });
+    const sub = sp.ends === 'here' ? `${upLen(sp.end - sp.start)} · bed ${fmt12(sp.bed)}, up ${fmt12(sp.wake)}`
+      : `Bed ${fmt12(sp.bed)} · counts on ${parseYmd(addDays(date, 1)).toLocaleDateString(undefined, { weekday: 'short' })}`;
+    add(sp.start, sp.end, { kind: 'sleep', label: 'Sleep', sub, color: UP_SLEEP_COLOR, covers: true });
   }
   for (const f of asArray(state.focusSessions)) {
     if (!f || !f.start || !f.end) continue;
@@ -8754,12 +8765,13 @@ function upAskQueue(nowMs = Date.now()) {
 }
 
 // Where a day's time went so far: each minute goes to one thing (logged time, then focus, sleep, events), counted
-// in hours. No percentages, no targets.
+// in hours over the day's count range (last night's bedtime to tonight's). No percentages, no targets.
 function upSoFar(date, nowMs = Date.now()) {
-  const ws = upDayStart(date), end = Math.min(upDayEnd(date), nowMs);
+  const range = upCountRange(date);
+  const ws = range.start, end = Math.min(range.end, nowMs);
   if (end <= ws) return null;
   const rank = { entry: 0, focus: 1, sleep: 2, event: 3 };
-  const segs = upSegments(date, nowMs).filter(s => s.covers && s.start < end).sort((a, b) => rank[a.kind] - rank[b.kind]);
+  const segs = upSegments(date, nowMs, range).filter(s => s.covers && s.start < end).sort((a, b) => rank[a.kind] - rank[b.kind]);
   const since = upSince();
   const pts = new Set([ws, end]);
   for (const s of segs) { pts.add(Math.max(ws, s.start)); pts.add(Math.min(end, s.end)); }
