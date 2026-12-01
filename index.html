@@ -902,7 +902,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v124';
+const APP_VERSION = 'v125';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -2255,7 +2255,7 @@ function submitMorningPopup() {
 
 // ---- v114: "I GET to" after the morning log ----
 const IGET_KEY = 'agendaai_iget_shown';   // the day it was last shown on this device; nothing synced
-const IGET_MAX = 4;
+const IGET_MAX = 5;
 function iGetToTodos(today) {
   return state.items
     .filter(it => it && it.trackCompletion && it.date === today && it.title
@@ -2287,9 +2287,20 @@ function markMorningCardSeen(day) {
   supaFetch(`/morning_card?day=eq.${day}`, { method: 'PATCH', headers: { Prefer: 'return=minimal' },
     body: JSON.stringify({ seen_at: new Date().toISOString() }) }).catch(() => {});
 }
+// v125 (Nov 30, Jase: the card "is very messy and unorganized"): rows of when and what, and Yesterday underneath
+// (hours and what slipped, from the day book, written by Python). Cards from before v125 (plain strings) still show.
 function iGetToCardHtml(card) {
-  const items = (Array.isArray(card.items) ? card.items : []).filter(x => typeof x === 'string' && x.trim()).slice(0, IGET_MAX);
-  return items.length ? '<ul>' + items.map(x => `<li>${escapeHtml(x)}</li>`).join('') + '</ul>' : '';
+  const rows = (Array.isArray(card.items) ? card.items : []).map(x => typeof x === 'string' ? { when: '', what: x } : x)
+    .filter(x => x && typeof x.what === 'string' && x.what.trim()).slice(0, IGET_MAX);
+  let html = '';
+  if (rows.length) {
+    html += '<div class="iget-head">Today</div><div class="iget-rows">' + rows.map(x =>
+      `<div class="iget-row"><span class="iget-when">${escapeHtml(typeof x.when === 'string' ? x.when : '')}</span>`
+      + `<span class="iget-what">${escapeHtml(x.what)}</span></div>`).join('') + '</div>';
+  }
+  const y = (Array.isArray(card.yesterday) ? card.yesterday : []).filter(x => typeof x === 'string' && x.trim()).slice(0, 2);
+  if (y.length) html += '<div class="iget-head">Yesterday</div><div class="iget-yday">' + y.map(x => `<div>${escapeHtml(x)}</div>`).join('') + '</div>';
+  return html;
 }
 // preview (Settings > Morning card): shows today's card without counting as seen, so the bot can still update it
 // and the real one still comes after the next sleep log.
@@ -13012,6 +13023,27 @@ async function enableReminders() {
   }
 }
 
+// v125: a device subscribed with an older push key (after the key changed) is moved to the current one on open, so
+// the PC's pings and the daily reminder keep reaching it.
+async function refreshPushKey() {
+  try {
+    if (!isRemindersOn() || !getSession() || !('serviceWorker' in navigator) || !('PushManager' in window)) return false;
+    if (typeof Notification !== 'undefined' && Notification.permission !== 'granted') return false;
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    const have = sub && sub.options && sub.options.applicationServerKey;
+    if (!sub || !have) return false;
+    const b64 = btoa(String.fromCharCode(...new Uint8Array(have))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    if (b64 === VAPID_PUBLIC_KEY) return false;
+    await sub.unsubscribe();
+    const fresh = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY) });
+    await supaFetch(`/push_subscriptions`, { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({ user_id: getSession().user_id, subscription: fresh.toJSON(), reminder_hour: getStoredReminderHour(),
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }) });
+    return true;
+  } catch (e) { return false; }
+}
+
 async function disableReminders() {
   try {
     if ('serviceWorker' in navigator) {
@@ -13458,6 +13490,7 @@ if (getSession() && supaConfigured()) {
   noteStartup();   // app events: no-op without a session or sync config
 }
 upOnOpen();   // v123: ask about untracked time (after the pull, the inbox and the morning log)
+setTimeout(() => { refreshPushKey(); }, 4000);   // v125: keep this device's push key current
 
 // Poll once a minute so the morning popup fires even if the app was
 // opened before 7am and left open.

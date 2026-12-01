@@ -518,6 +518,17 @@ textarea { min-height: 80px; resize: vertical; line-height: 1.4; }
 .iget-go { width: 100%; min-height: 52px; margin-top: 28px; font-size: 17px; }
 .iget-note { margin: 18px 0 0; padding: 10px 12px; border-radius: 12px; background: var(--accent-soft); color: var(--accent-ink); font-size: 15px; text-align: left; overflow-wrap: anywhere; }
 .iget-note[hidden] { display: none; }
+/* v125: the card in rows */
+.iget-sub { font-size: 17px; }
+.iget-list { margin-top: 20px; }
+.iget-head { font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 18px 0 6px; }
+.iget-list > .iget-head:first-child { margin-top: 0; }
+.iget-rows { display: flex; flex-direction: column; gap: 2px; }
+.iget-row { display: grid; grid-template-columns: 72px 1fr; gap: 12px; align-items: baseline; padding: 7px 0; border-bottom: 1px solid var(--border, rgba(0,0,0,.07)); }
+.iget-row:last-child { border-bottom: 0; }
+.iget-when { font-size: 14px; font-weight: 600; color: var(--accent); white-space: nowrap; }
+.iget-what { font-size: 16px; line-height: 1.35; overflow-wrap: anywhere; }
+.iget-yday { font-size: 14px; line-height: 1.5; color: var(--text-secondary); }
 
 /* Dismiss control for the morning popup — the explicit exit so a blocking modal
    can never hide the recovery surface (Settings / Sync now / Import / Export). */

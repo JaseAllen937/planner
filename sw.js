@@ -2,7 +2,7 @@
 // BUMP THIS VERSION when you ship changes, otherwise the iPhone keeps the
 // old cached files forever. Bump APP_VERSION in index.html to the SAME value —
 // they must always match; APP_VERSION is what Settings and the export legend show.
-const VERSION = 'v124';
+const VERSION = 'v125';
 const CACHE = `agendaai-${VERSION}`;
 const ASSETS = [
   './',
@@ -50,7 +50,9 @@ self.addEventListener('push', (event) => {
   event.waitUntil(
     self.registration.showNotification(data.title || 'AgendaAI', {
       body: data.body || '',
-      tag: 'agendaai-daily',     // replace yesterday's notification instead of stacking
+      // replace yesterday's notification instead of stacking. v125: the PC's "What were you doing?" pings carry their
+      // own tag, so they never replace the daily reminder.
+      tag: (typeof data.tag === 'string' && data.tag) ? data.tag : 'agendaai-daily',
       renotify: true,
       icon: './icons/icon-192.png',
       badge: './icons/icon-192.png',
