@@ -902,7 +902,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v125';
+const APP_VERSION = 'v126';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -2727,6 +2727,54 @@ function toggleFocusPause() {
   else pauseFocusSession();
 }
 
+// v126 (Dec 1, Jase: "Had one from 10-12 and saved it but my phone made it pop up causing it to resave later it should
+// auto end on phone if saved on computer"). meta.focusEnded keeps the start of each session that ended (saved, dropped
+// or discarded) on any device. A merge ends a running session that ended elsewhere, and the device says so.
+const FOCUS_ENDED_KEEP = 30;
+function markFocusEnded(start) {
+  if (!start) return;
+  if (!state.meta || typeof state.meta !== 'object') state.meta = {};
+  const m = (state.meta.focusEnded && typeof state.meta.focusEnded === 'object') ? state.meta.focusEnded : {};
+  m[start] = nowIso();
+  state.meta.focusEnded = trimFocusEnded(m);
+}
+function trimFocusEnded(m) {
+  return Object.fromEntries(Object.entries(m || {}).filter(([k, v]) => typeof k === 'string' && typeof v === 'string')
+    .sort((a, b) => b[1].localeCompare(a[1])).slice(0, FOCUS_ENDED_KEEP));
+}
+// The same session saved twice (two devices each ended it before hearing from the other) is one session: the first
+// save (the earlier end) stays, the later copy is deleted everywhere.
+function settleFocus(merged) {
+  const tomb = merged.meta.tombstones;
+  const byStart = new Map();
+  for (const f of asArray(merged.focusSessions)) {
+    if (!f || !f.start || !f.id) continue;
+    const k = Date.parse(f.start);
+    if (!isFinite(k)) continue;
+    const prev = byStart.get(k);
+    if (!prev) { byStart.set(k, f); continue; }
+    const keep = (Date.parse(f.end) || Infinity) < (Date.parse(prev.end) || Infinity) ? f : prev;
+    const drop = keep === f ? prev : f;
+    tomb['focusSessions:' + drop.id] = new Date().toISOString();
+    byStart.set(k, keep);
+  }
+  merged.focusSessions = asArray(merged.focusSessions).filter(f => !f || !f.id || !tomb['focusSessions:' + f.id]);
+  const af = merged.activeFocus;
+  if (af && af.start) {
+    const at = Date.parse(af.start);
+    if ((merged.meta.focusEnded && merged.meta.focusEnded[af.start]) || byStart.has(at)) merged.activeFocus = null;
+  }
+}
+// After a merge took away the session running here: the focus screen closes, a countdown stops, and he's told.
+function focusEndedElsewhere(start) {
+  clearTimeout(_countdownTimer); _countdownTimer = null;
+  try { holdFocusWakeLock(false); } catch (e) { /* no wake lock */ }
+  closeFocusOverlay();
+  if (spaceSheet.classList.contains('open') && spaceForm && spaceForm.mode === 'focus-forgot') closeSpaceSheet();
+  const saved = asArray(state.focusSessions).some(f => f && f.start && Date.parse(f.start) === Date.parse(start));
+  toast(saved ? 'That focus session was saved on your other device' : 'That focus session was ended on your other device');
+}
+
 function endFocusSession() {
   const af = state.activeFocus;
   if (!af) { closeFocusOverlay(); return; }
@@ -2742,6 +2790,7 @@ function endFocusSession() {
 function finishFocusSession(endAt, stated, opts = {}) {
   const af = state.activeFocus;
   if (!af) return;
+  markFocusEnded(af.start);   // v126: every device ends this session once it hears
   const startMs = Date.parse(af.start);
   closeFocusOverlay();
   clearTimeout(_countdownTimer); _countdownTimer = null;
@@ -2918,6 +2967,7 @@ function discardFocusSession() {
   if (!state.activeFocus) { closeFocusOverlay(); return; }
   if (!confirm('Discard this focus session? Nothing will be saved.')) return;
   const discardedStart = focusNudgeKey(state.activeFocus);
+  markFocusEnded(state.activeFocus.start);   // v126: discarded here = ended on every device
   if (state.activeFocus.countdownMin) { clearTimeout(_countdownTimer); _countdownTimer = null; holdFocusWakeLock(false); }
   state.activeFocus = null;
   saveState();
@@ -11517,6 +11567,11 @@ function mergeStates(localState, remoteState, base) {
   // device. Independent of the newer-base clone.
   for (const spec of SCALAR_MERGES) mergeScalarField(merged, localState, remoteState, spec);
 
+  // 3d. v126: sessions that ended on either device end everywhere; a double save of one session is one session.
+  merged.meta.focusEnded = trimFocusEnded(Object.assign({},
+    (localState.meta && localState.meta.focusEnded) || {}, (remoteState.meta && remoteState.meta.focusEnded) || {}));
+  settleFocus(merged);
+
   // 4. meta.updated_at = MAX of the two.
   merged.meta.updated_at = new Date(Math.max(localAt, remoteAt)).toISOString();
 
@@ -11708,9 +11763,11 @@ function rememberSynced(blob, version) {
 function mergeFromCloud(remote, gen) {
   if (gen !== undefined && gen !== _syncGen) return false;
   const b = loadSyncBase();
+  const running = state.activeFocus && state.activeFocus.start;
   state = mergeStates(state, remote.data || {}, b && b.h);
   saveStateLocalOnly();
   rememberSynced(remote.data || {}, remote.updated_at);
+  if (running && !(state.activeFocus && state.activeFocus.start === running)) focusEndedElsewhere(running);   // v126
   return true;
 }
 // v123 (Nov 24, Jase: "is there a log to see why it deleted"): every save this device lands in the cloud is logged in
@@ -11881,6 +11938,7 @@ async function initialSync() {
       if (res.merged) { render(); maybeShowMorningPopup(); }
     }
     localStorage.setItem(SYNCED_AT_KEY, nowIso());
+    openFocusAfterPull();   // v126
     // This device's data now belongs to the signed-in user. Single write point
     // covering every successful sign-in/boot sync (device-side only).
     const _sess = getSession();
@@ -11895,6 +11953,7 @@ async function initialSync() {
   } catch (e) {
     console.warn('Initial sync failed:', e);
     setSyncStatus(navigator.onLine ? 'error' : 'offline');
+    openFocusAfterPull();   // v126: the pull failed: resume as before
   }
 }
 
@@ -13468,9 +13527,17 @@ initWheelPickers();
 render();
 if (state.activeFocus && state.activeFocus.countdownMin) scheduleFocusCountdown();   // v117: a countdown that was running
 
-// Resume an in-progress focus session if one was running when the app closed.
+// Resume an in-progress focus session if one was running when the app closed. v126: signed in and online, the screen
+// waits for the first pull (at most 6 seconds), so a session saved on another device never pops up here.
+let _focusAfterPull = false;
+function openFocusAfterPull() {
+  if (!_focusAfterPull) return;
+  _focusAfterPull = false;
+  if (state.activeFocus) openFocusOverlay();
+}
 if (state.activeFocus) {
-  openFocusOverlay();
+  if (getSession() && supaConfigured() && navigator.onLine) { _focusAfterPull = true; setTimeout(openFocusAfterPull, 6000); }
+  else openFocusOverlay();
 }
 
 // If we were opened from a notification click (./index.html?view=upcoming),

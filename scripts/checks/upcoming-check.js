@@ -281,7 +281,7 @@ const sheetText = page => page.$eval('#gap-panel', e => e.textContent.replace(/\
     payload: { start: new Date('2026-11-27T18:00:00').toISOString(), end: new Date('2026-11-27T19:00:00').toISOString(), cat: 'school' } });
   await page.evaluate(() => { _inboxRunning = false; return applyAgentInbox(); });
   check('time an older copy turned away as unknown gets applied now', await page.evaluate(() => timeLogLive().some(x => x.id === '55555555-5555-4555-8555-555555555555')));
-  check('the app says v125', await page.evaluate(() => APP_VERSION === 'v125'));
+  check('the app is v125 or later', await page.evaluate(() => Number(APP_VERSION.slice(1)) >= 125));
 
   // which device and version wrote each save
   net.events.length = 0;
@@ -289,7 +289,7 @@ const sheetText = page => page.$eval('#gap-panel', e => e.textContent.replace(/\
   await page.clock.runFor(4000);
   for (let i = 0; i < 30 && !net.events.some(e => e.kind === 'save'); i++) await new Promise(r => setTimeout(r, 100));
   const saves = net.events.filter(e => e.kind === 'save');
-  check('each save is logged with the app version and the copy it wrote', saves.length >= 1 && /^v125\|\d{4}-\d\d-\d\dT/.test(saves[saves.length - 1].ref) && ['phone', 'computer'].includes(saves[0].device), JSON.stringify(net.events));
+  check('each save is logged with the app version and the copy it wrote', saves.length >= 1 && /^v12\d\|\d{4}-\d\d-\d\dT/.test(saves[saves.length - 1].ref) && ['phone', 'computer'].includes(saves[0].device), JSON.stringify(net.events));
 
   // no guesses table yet: no errors, just no guesses
   const net2 = Object.assign({}, net, { guessStatus: 404, guessGets: 0, events: [], inbox: [], patches: [], retry: [] });

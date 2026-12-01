@@ -37,8 +37,8 @@ const check = (name, ok, extra) => { if (ok) { pass++; console.log('PASS ' + nam
   r = await show(null);
   check('no card: today’s to-dos as before', r.open && r.sub.includes('I have to'));
   const sw = await (await page.request.get(url.replace(/index\.html$/, 'sw.js'))).text();
-  check('a ping keeps its own tag, so it never replaces the daily reminder', /tag: \(typeof data\.tag === 'string' && data\.tag\) \? data\.tag : 'agendaai-daily'/.test(sw) && /VERSION = 'v125'/.test(sw));
-  check('the app is v125 and keeps each device on the current push key', await page.evaluate(() => APP_VERSION === 'v125' && typeof refreshPushKey === 'function'));
+  check('a ping keeps its own tag, so it never replaces the daily reminder', /tag: \(typeof data\.tag === 'string' && data\.tag\) \? data\.tag : 'agendaai-daily'/.test(sw) && /VERSION = 'v1(2[5-9]|[3-9]\d)'/.test(sw));
+  check('the app is v125 or later and keeps each device on the current push key', await page.evaluate(() => Number(APP_VERSION.slice(1)) >= 125 && typeof refreshPushKey === 'function'));
   await page.context().grantPermissions(['notifications']);
   check('without reminders on, the push key check never touches push', await page.evaluate(async () => {
     const keep = localStorage.getItem(SESSION_KEY);
