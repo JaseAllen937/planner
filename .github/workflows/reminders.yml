@@ -31,7 +31,7 @@ jobs:
       - name: Send
         env:
           # VAPID public key is safe to commit / put in plain env.
-          VAPID_PUBLIC_KEY:    "BCxQNovtakEZ1v6veQ0x93T1FuaH0MZ22Puxk-elQ_ypzKYThqFmfEuyQBC29SusN1rRBSVv7h4CiWUfjP8d-x8"
+          VAPID_PUBLIC_KEY:    "BPPfuLILHN0q6R-sG5ewDQbB-4Vt2BgDR5QZ3LJsrGuSj_d3LAh9Pex6C-6vwCoSj98UuhTqiLh6ICNTBT2lHt8"
           SUPABASE_URL:        "https://jmvetxcxvabrzoppoxwm.supabase.co"
           # Secrets — never committed.
           VAPID_PRIVATE_KEY:        ${{ secrets.VAPID_PRIVATE_KEY }}
