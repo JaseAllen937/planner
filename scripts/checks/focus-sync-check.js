@@ -188,7 +188,7 @@ const pull = page => page.evaluate(async () => { if (_syncTimer) clearTimeout(_s
   await phone.evaluate(() => { state.activeFocus.lapses = 1; saveState(); if (_syncTimer) clearTimeout(_syncTimer); });
   await pull(phone);
   check('ended under a minute on the computer (nothing saved): it ends here too', await phone.evaluate(a => state.activeFocus === null && !state.focusSessions.some(f => f.start === a), start7));
-  check('the app is v126', await phone.evaluate(() => APP_VERSION === 'v126'));
+  check('the app is v126 or later', await phone.evaluate(() => Number(APP_VERSION.slice(1)) >= 126));
   check('no page errors', errors.length === 0, errors.join(' | '));
   const failed = results.filter(r => !r.ok).length;
   console.log(`${results.length - failed}/${results.length} passed`);
