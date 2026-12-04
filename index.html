@@ -902,7 +902,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v128';
+const APP_VERSION = 'v129';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -2295,6 +2295,9 @@ function iGetToCardHtml(card) {
   const rows = (Array.isArray(card.items) ? card.items : []).map(x => typeof x === 'string' ? { when: '', what: x } : x)
     .filter(x => x && typeof x.what === 'string' && x.what.trim()).slice(0, IGET_MAX);
   let html = '';
+  // v129: birthdays today, from People (Python puts them on the card)
+  const bd = (Array.isArray(card.birthdays) ? card.birthdays : []).filter(x => typeof x === 'string' && x.trim()).slice(0, 3);
+  if (bd.length) html += '<div class="iget-bdays">' + bd.map(x => `<div>${escapeHtml(x)}</div>`).join('') + '</div>';
   if (rows.length) {
     html += '<div class="iget-head">Today</div><div class="iget-rows">' + rows.map(x =>
       `<div class="iget-row"><span class="iget-when">${escapeHtml(typeof x.when === 'string' ? x.when : '')}</span>`
@@ -6662,6 +6665,82 @@ const PERSON_NOTE_FIELDS = [
   { key: 'approach', label: 'How to show up for them', ph: 'How to be good to them. What they need from you.' }
 ];
 function findPerson(id) { return peopleList().find(p => p.id === id) || null; }
+
+// ---- v129 People v2 (Dec 4). Jase, Nov 22: "for people, I want to make it more sohisticated and organized with how
+// people are related to me" and "people should also include importance or role in my life"; Dec 4: "let's split up
+// people now into different groups". His picks: fixed groups with his own circles inside, 4 importance levels plus a
+// role, birthdays. Importance only groups and sorts: no scores, no "overdue" (law 4 still holds). ----
+const PERSON_GROUPS = [{ id: 'family', label: 'Family' }, { id: 'friends', label: 'Friends' }, { id: 'school', label: 'School' }, { id: 'work', label: 'Work' }];
+const PERSON_IMPORTANCE = [{ id: 'inner', label: 'Inner circle' }, { id: 'close', label: 'Close' }, { id: 'regular', label: 'Regular' }, { id: 'acquaintance', label: 'Acquaintance' }];
+const PERSON_MAX = { circle: 30, circles: 6, relationship: 60, role: 60, met: 120, linkAs: 40, links: 10 };
+const PERSON_BDAY = /^(?:(\d{4})-)?(\d{2})-(\d{2})$/;
+const PEOPLE_VIEW_KEY = 'agendaai_people_view_v1';
+function personGroupLabel(id) { const g = PERSON_GROUPS.find(x => x.id === id); return g ? g.label : ''; }
+function personImportanceLabel(id) { const g = PERSON_IMPORTANCE.find(x => x.id === id); return g ? g.label : ''; }
+function personImportanceRank(p) { const i = PERSON_IMPORTANCE.findIndex(x => x.id === p.importance); return i < 0 ? PERSON_IMPORTANCE.length : i; }
+function personCircles(p) { return asArray(p && p.circles).filter(c => typeof c === 'string' && c.trim()); }
+function personLinks(p) { return asArray(p && p.links).filter(l => l && typeof l.to === 'string' && typeof l.as === 'string' && findPerson(l.to)); }
+function personWhere(p) {
+  const g = personGroupLabel(p.group), cs = personCircles(p);
+  return g + (g && cs.length ? ' › ' : '') + cs.join(', ');
+}
+function personBirthdayText(b) {
+  const m = PERSON_BDAY.exec(String(b || ''));
+  if (!m) return '';
+  const d = new Date(2000, Number(m[2]) - 1, Number(m[3]));
+  return d.toLocaleDateString(undefined, { month: 'long', day: 'numeric' }) + (m[1] ? ', ' + m[1] : '');
+}
+function personBirthdayOk(b, today) {
+  const m = PERSON_BDAY.exec(String(b));
+  if (!m) return false;
+  const y = m[1] ? Number(m[1]) : 2000, mo = Number(m[2]), d = Number(m[3]);
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getMonth() !== mo - 1 || dt.getDate() !== d) return false;
+  return !m[1] || y <= Number(String(today || todayDate()).slice(0, 4));
+}
+// The People v2 fields of an op payload (or a sheet), checked. Returns { set } or { err }. selfId: whose they are.
+function personProfileFrom(src, selfId) {
+  const set = {};
+  const text = (k, max) => {
+    if (src[k] === undefined) return true;
+    if (typeof src[k] !== 'string') return false;
+    const t = src[k].replace(/\s+/g, ' ').trim();
+    if (t.length > max) return false;
+    set[k] = t; return true;
+  };
+  if (src.group !== undefined) { if (src.group !== '' && !PERSON_GROUPS.some(g => g.id === src.group)) return { err: 'invalid group' }; set.group = src.group; }
+  if (src.importance !== undefined) { if (src.importance !== '' && !PERSON_IMPORTANCE.some(g => g.id === src.importance)) return { err: 'invalid importance' }; set.importance = src.importance; }
+  if (!text('relationship', PERSON_MAX.relationship) || !text('role', PERSON_MAX.role) || !text('met', PERSON_MAX.met)) return { err: 'text too long' };
+  if (src.birthday !== undefined) { if (src.birthday !== '' && !personBirthdayOk(src.birthday)) return { err: 'invalid birthday' }; set.birthday = src.birthday; }
+  if (src.circles !== undefined) {
+    if (!Array.isArray(src.circles)) return { err: 'circles must be a list' };
+    const cs = [];
+    for (const c of src.circles) {
+      if (typeof c !== 'string') return { err: 'invalid circles' };
+      const t = c.replace(/\s+/g, ' ').trim();
+      if (!t) continue;
+      if (t.length > PERSON_MAX.circle) return { err: 'invalid circles' };
+      if (!cs.some(x => x.toLowerCase() === t.toLowerCase())) cs.push(t);
+    }
+    if (cs.length > PERSON_MAX.circles) return { err: 'too many circles' };
+    set.circles = cs;
+  }
+  if (src.links !== undefined) {
+    if (!Array.isArray(src.links)) return { err: 'links must be a list' };
+    const ls = [];
+    for (const l of src.links) {
+      if (!l || typeof l.to !== 'string' || typeof l.as !== 'string') return { err: 'invalid links' };
+      const as = l.as.replace(/\s+/g, ' ').trim();
+      if (l.to === selfId || !findPerson(l.to) || !as || as.length > PERSON_MAX.linkAs) return { err: 'invalid links' };
+      if (!ls.some(x => x.to === l.to)) ls.push({ to: l.to, as });
+    }
+    if (ls.length > PERSON_MAX.links) return { err: 'too many links' };
+    set.links = ls;
+  }
+  return { set };
+}
+const PERSON_PROFILE_KEYS = ['group', 'circles', 'relationship', 'role', 'importance', 'met', 'birthday', 'links'];
+function personSame(a, b) { return JSON.stringify(a === undefined ? '' : a) === JSON.stringify(b === undefined ? '' : b); }
 function contactsForPerson(id) { return contactsList().filter(c => c.personId === id); }
 function threadsForPerson(id)  { return threadsList().filter(t => t.personId === id); }
 function lastContactDate(id) {
@@ -6737,17 +6816,54 @@ function renderPeople() {
   }
 }
 
+function peopleViewMode() {
+  try { const v = localStorage.getItem(PEOPLE_VIEW_KEY); if (v === 'group' || v === 'importance' || v === 'since') return v; } catch (e) { /* storage off */ }
+  return 'group';
+}
+// v129: the same rows, three ways. By group (circles inside each group; someone in two circles shows in both), by
+// importance, or the longest-since list from before.
 function renderPeopleList(body) {
   const people = peopleSorted();
+  const mode = peopleViewMode();
   const head = `<div class="vault-section-head"><span class="vault-section-title">People</span><button type="button" class="vault-mini-btn" data-pact="add-person">+ Add person</button></div>`;
   if (!people.length) {
     body.innerHTML = `<div class="vault-section">${head}<div class="people-empty">Add the people you want to keep up with.</div></div>`;
     return;
   }
-  // Layout A — name + about + most-recent note; days-since top-right; Undo then
-  // Saw bottom-right. No scores, streaks, colour or "overdue": days-since is a
-  // plain number and the sort order is the only pressure (law 4).
-  const rows = people.map(p => {
+  const seg = `<div class="people-views" role="group" aria-label="Show people">${[['group', 'By group'], ['importance', 'By importance'], ['since', 'Longest since']].map(([k, l]) =>
+    `<button type="button" class="people-view-btn${mode === k ? ' on' : ''}" data-pact="people-view" data-view="${k}" aria-pressed="${mode === k}">${l}</button>`).join('')}</div>`;
+  const byRank = list => list.slice().sort((a, b) => personImportanceRank(a) - personImportanceRank(b) || String(a.name).localeCompare(String(b.name)));
+  const section = (title, list, sub) => list.length ? `<div class="people-sec"><div class="people-sec-title">${escapeHtml(title)}<span class="people-sec-n">${list.length}</span></div>${sub || ''}<div class="people-list">${list.map(peopleRowHtml).join('')}</div></div>` : '';
+  if (mode === 'importance') {
+    const secs = PERSON_IMPORTANCE.map(g => section(g.label, people.filter(p => p.importance === g.id).sort((a, b) => String(a.name).localeCompare(String(b.name)))))
+      .concat(section('Not set', people.filter(p => !personImportanceLabel(p.importance)).sort((a, b) => String(a.name).localeCompare(String(b.name)))));
+    body.innerHTML = `<div class="vault-section">${head}${seg}${secs.join('')}</div>`;
+    return;
+  }
+  if (mode === 'group') {
+    const secs = PERSON_GROUPS.concat([{ id: '', label: 'No group' }]).map(g => {
+      const inG = people.filter(p => (g.id ? p.group === g.id : !personGroupLabel(p.group)));
+      if (!inG.length) return '';
+      const circles = [];
+      inG.forEach(p => personCircles(p).forEach(c => { if (!circles.some(x => x.toLowerCase() === c.toLowerCase())) circles.push(c); }));
+      circles.sort((a, b) => inG.filter(p => personCircles(p).includes(b)).length - inG.filter(p => personCircles(p).includes(a)).length || a.localeCompare(b));
+      const loose = byRank(inG.filter(p => !personCircles(p).length));
+      const subs = circles.map(c => {
+        const inC = byRank(inG.filter(p => personCircles(p).some(x => x.toLowerCase() === c.toLowerCase())));
+        return `<div class="people-circle"><div class="people-circle-title">${escapeHtml(c)}<span class="people-sec-n">${inC.length}</span></div><div class="people-list">${inC.map(peopleRowHtml).join('')}</div></div>`;
+      }).join('');
+      return `<div class="people-sec"><div class="people-sec-title">${escapeHtml(g.label)}<span class="people-sec-n">${inG.length}</span></div>${loose.length ? `<div class="people-list">${loose.map(peopleRowHtml).join('')}</div>` : ''}${subs}</div>`;
+    });
+    body.innerHTML = `<div class="vault-section">${head}${seg}${secs.join('')}</div>`;
+    return;
+  }
+  body.innerHTML = `<div class="vault-section">${head}${seg}<div class="people-list">${people.map(peopleRowHtml).join('')}</div></div>`;
+}
+
+// Layout A — name + about + most-recent note; days-since top-right; Undo then
+// Saw bottom-right. No scores, streaks, colour or "overdue": days-since is a
+// plain number and the sort order is the only pressure (law 4).
+function peopleRowHtml(p) {
     const last = lastContactDate(p.id);
     const daysHtml = last == null ? 'never' : `${daysSinceContact(last)}d`;
     const about = (p.about || '').trim();
@@ -6760,12 +6876,15 @@ function renderPeopleList(body) {
     const undoBtn = recent
       ? `<button type="button" class="people-row-btn" data-pact="undo-contact" data-id="${escapeHtml(p.id)}">Undo</button>`
       : '';
+    const who = [p.relationship, p.role].filter(x => typeof x === 'string' && x.trim()).join(' · ');   // v129
+    const whoHtml = who ? `<div class="people-row-who">${escapeHtml(who)}</div>` : '';
     return `
       <div class="people-row" data-pact="open-person" data-id="${escapeHtml(p.id)}">
         <div class="people-row-top">
           <span class="people-row-name">${escapeHtml(p.name)}</span>
           <span class="people-row-days">${escapeHtml(daysHtml)}</span>
         </div>
+        ${whoHtml}
         ${aboutHtml}
         ${noteHtml}
         <div class="people-row-controls">
@@ -6773,8 +6892,6 @@ function renderPeopleList(body) {
           <button type="button" class="people-row-btn people-row-btn-saw" data-pact="saw-person" data-id="${escapeHtml(p.id)}">Saw</button>
         </div>
       </div>`;
-  }).join('');
-  body.innerHTML = `<div class="vault-section">${head}<div class="people-list">${rows}</div></div>`;
 }
 
 // The briefing — name + about, one-tap log, then history (newest first).
@@ -6818,11 +6935,29 @@ function renderPersonDetail(body, p) {
         <button type="button" class="space-arrow" data-pact="delete-person" data-id="${escapeHtml(p.id)}" aria-label="Delete">✕</button>
       </span>
     </div>
+    ${personProfileHtml(p)}
     <button type="button" class="btn btn-primary people-log-btn" data-pact="saw-person" data-id="${escapeHtml(p.id)}">Saw ${escapeHtml(p.name)} today</button>
     <div class="vault-section">
       <div class="vault-section-head"><span class="vault-section-title">History</span></div>
       ${historyHtml}
     </div>`;
+}
+
+// v129: who they are to him. Links show on both people: on Sarah "Mike's sister", on Mike "Sarah (sister)".
+function personProfileHtml(p) {
+  const rows = [];
+  const row = (k, v) => { if (v) rows.push(`<div class="people-prof-row"><span class="people-prof-k">${k}</span><span class="people-prof-v">${v}</span></div>`); };
+  row('Group', escapeHtml(personWhere(p)));
+  row('Relationship', escapeHtml(p.relationship || ''));
+  row('Role', escapeHtml(p.role || ''));
+  row('Importance', escapeHtml(personImportanceLabel(p.importance)));
+  row('How you met', escapeHtml(p.met || ''));
+  row('Birthday', escapeHtml(personBirthdayText(p.birthday)));
+  const out = personLinks(p).map(l => `<button type="button" class="people-link" data-pact="open-person" data-id="${escapeHtml(l.to)}">${escapeHtml(findPerson(l.to).name)}'s ${escapeHtml(l.as)}</button>`);
+  const back = peopleList().filter(x => x.id !== p.id).flatMap(x => personLinks(x).filter(l => l.to === p.id)
+    .map(l => `<button type="button" class="people-link" data-pact="open-person" data-id="${escapeHtml(x.id)}">${escapeHtml(x.name)} (${escapeHtml(l.as)})</button>`));
+  row('Linked', out.concat(back).join(' '));
+  return `<div class="vault-section people-prof">${rows.length ? rows.join('') : '<div class="people-empty">No group, role or birthday yet. Tap ✎ or tell the Hub.</div>'}</div>`;
 }
 
 // Field-wise write: only rewrites the one field; other fields on the record and
@@ -6846,6 +6981,7 @@ function onPeopleBodyClick(e) {
   else if (act === 'delete-person') deletePerson(id);
   else if (act === 'saw-person')    sawPerson(id);
   else if (act === 'undo-contact')  undoContact(id);
+  else if (act === 'people-view')   { try { localStorage.setItem(PEOPLE_VIEW_KEY, el.dataset.view); } catch (err) { /* storage off */ } renderPeople(); }
 }
 
 // ---- Mutations (each: mutate -> saveState -> render) ----
@@ -6864,6 +7000,8 @@ function openPersonSheet(id) {
     <input type="text" id="person-name" class="people-log-date" maxlength="80" autocomplete="off" placeholder="Name" value="${p ? escapeHtml(p.name) : ''}">
     <label class="people-log-label" for="person-about">About <span class="people-log-hint">(optional)</span></label>
     <input type="text" id="person-about" class="people-log-date" maxlength="120" autocomplete="off" placeholder="A line to remember them by" value="${p ? escapeHtml(p.about || '') : ''}">
+    ${personSheetFields(p)}
+    <div class="people-sheet-err" id="person-err" hidden></div>
     <div class="people-sheet-actions">
       <button type="button" class="btn" data-person="cancel">Cancel</button>
       <button type="button" class="btn btn-primary" data-person="save">Save</button>
@@ -6873,19 +7011,84 @@ function openPersonSheet(id) {
     if (btn.dataset.person === 'cancel') closePeopleSheet();
     else savePersonSheet(id);
   }));
+  const linksBox = document.getElementById('person-links');
+  if (linksBox) linksBox.addEventListener('click', e => {   // v129: links on the sheet
+    const rm = e.target.closest('[data-link-rm]'), add = e.target.closest('[data-link-add]');
+    if (rm) personSheetLinks.splice(Number(rm.dataset.linkRm), 1);
+    else if (add) {
+      const as = (document.getElementById('person-link-as').value || '').replace(/\s+/g, ' ').trim(), to = document.getElementById('person-link-to').value;
+      if (!as || !to) return;
+      personSheetLinks.push({ to, as: as.slice(0, PERSON_MAX.linkAs) });
+    } else return;
+    linksBox.innerHTML = personSheetLinksHtml(id);
+  });
   requestAnimationFrame(() => { const n = document.getElementById('person-name'); if (n) n.focus(); });
 }
 
+// v129: every People v2 field on the sheet. Links: the ones he has, each with ✕, and one row to add another.
+let personSheetLinks = [];
+function personSheetFields(p) {
+  personSheetLinks = p ? personLinks(p).map(l => ({ to: l.to, as: l.as })) : [];
+  const opt = (list, cur, none) => `<option value="">${none}</option>` + list.map(g => `<option value="${g.id}"${cur === g.id ? ' selected' : ''}>${g.label}</option>`).join('');
+  const m = PERSON_BDAY.exec(String(p && p.birthday || '')) || [];
+  const months = Array.from({ length: 12 }, (_, i) => `<option value="${String(i + 1).padStart(2, '0')}"${Number(m[2]) === i + 1 ? ' selected' : ''}>${new Date(2000, i, 1).toLocaleDateString(undefined, { month: 'short' })}</option>`).join('');
+  const days = Array.from({ length: 31 }, (_, i) => `<option value="${String(i + 1).padStart(2, '0')}"${Number(m[3]) === i + 1 ? ' selected' : ''}>${i + 1}</option>`).join('');
+  const v = k => escapeHtml(p && typeof p[k] === 'string' ? p[k] : '');
+  return `
+    <div class="people-sheet-grid">
+      <div><label class="people-log-label" for="person-group">Group</label><select id="person-group" class="people-log-date">${opt(PERSON_GROUPS, p && p.group, 'None')}</select></div>
+      <div><label class="people-log-label" for="person-importance">Importance</label><select id="person-importance" class="people-log-date">${opt(PERSON_IMPORTANCE, p && p.importance, 'Not set')}</select></div>
+    </div>
+    <label class="people-log-label" for="person-circles">Circles <span class="people-log-hint">(inside the group, comma between: UNG, Nighthawks)</span></label>
+    <input type="text" id="person-circles" class="people-log-date" autocomplete="off" value="${escapeHtml(personCircles(p || {}).join(', '))}">
+    <label class="people-log-label" for="person-relationship">Relationship to you</label>
+    <input type="text" id="person-relationship" class="people-log-date" maxlength="${PERSON_MAX.relationship}" autocomplete="off" placeholder="roommate, sister, Dad's coworker" value="${v('relationship')}">
+    <label class="people-log-label" for="person-role">Role in your life</label>
+    <input type="text" id="person-role" class="people-log-date" maxlength="${PERSON_MAX.role}" autocomplete="off" placeholder="mentor, best friend" value="${v('role')}">
+    <label class="people-log-label" for="person-met">How you met</label>
+    <input type="text" id="person-met" class="people-log-date" maxlength="${PERSON_MAX.met}" autocomplete="off" placeholder="UNG orientation, Aug 2025" value="${v('met')}">
+    <label class="people-log-label" for="person-bmonth">Birthday</label>
+    <div class="people-sheet-bday">
+      <select id="person-bmonth" class="people-log-date" aria-label="Month"><option value="">Month</option>${months}</select>
+      <select id="person-bday" class="people-log-date" aria-label="Day"><option value="">Day</option>${days}</select>
+      <input type="text" id="person-byear" class="people-log-date" inputmode="numeric" maxlength="4" placeholder="Year (optional)" aria-label="Year" value="${m[1] || ''}">
+    </div>
+    <div class="people-log-label">Linked people</div>
+    <div id="person-links">${personSheetLinksHtml(p ? p.id : null)}</div>`;
+}
+function personSheetLinksHtml(selfId) {
+  const others = peopleList().filter(x => x.id !== selfId && !personSheetLinks.some(l => l.to === x.id)).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  return personSheetLinks.map((l, i) => `<div class="people-sheet-link"><span>${escapeHtml(findPerson(l.to) ? findPerson(l.to).name : '?')}'s ${escapeHtml(l.as)}</span><button type="button" class="space-arrow" data-link-rm="${i}" aria-label="Remove link">✕</button></div>`).join('')
+    + (others.length && personSheetLinks.length < PERSON_MAX.links ? `<div class="people-sheet-link-add"><span>This person is</span>
+      <input type="text" id="person-link-as" class="people-log-date" maxlength="${PERSON_MAX.linkAs}" placeholder="sister" aria-label="What they are to them">
+      <span>of</span><select id="person-link-to" class="people-log-date" aria-label="Who">${others.map(x => `<option value="${escapeHtml(x.id)}">${escapeHtml(x.name)}</option>`).join('')}</select>
+      <button type="button" class="btn" data-link-add="1">Add</button></div>` : '');
+}
+function personSheetProfile(selfId) {
+  const val = id => (document.getElementById(id) || {}).value || '';
+  const mo = val('person-bmonth'), d = val('person-bday'), y = val('person-byear').trim();
+  const birthday = mo && d ? (y ? `${y}-${mo}-${d}` : `${mo}-${d}`) : '';
+  return personProfileFrom({ group: val('person-group'), importance: val('person-importance'),
+    circles: val('person-circles').split(','), relationship: val('person-relationship'), role: val('person-role'),
+    met: val('person-met'), birthday, links: personSheetLinks }, selfId);
+}
 function savePersonSheet(id) {
   const name = (document.getElementById('person-name').value || '').trim();
   if (!name) return;   // name required
   const about = (document.getElementById('person-about').value || '').trim();
   const p = id ? findPerson(id) : null;
+  const prof = personSheetProfile(id);
+  if (prof.err) {
+    const e = document.getElementById('person-err');
+    if (e) { e.textContent = prof.err === 'invalid birthday' ? 'That birthday isn\'t a real date.' : 'Something there is too long.'; e.hidden = false; }
+    return;
+  }
   if (p) {
     p.name = name;
     p.about = about;                                   // the one optional line; tag left untouched
+    PERSON_PROFILE_KEYS.forEach(k => { if (!personSame(p[k], prof.set[k])) p[k] = prof.set[k]; });
   } else {
-    peopleList().push({ id: uuid(), name, about, createdAt: todayDate() });
+    peopleList().push(Object.assign({ id: uuid(), name, about, createdAt: todayDate() }, prof.set));
   }
   closePeopleSheet();
   saveState(); render();
@@ -12640,7 +12843,9 @@ function applyInboxRow(row) {
     if (!name) return reject('invalid name');
     const about = inboxText(p.about, INBOX_ABOUT_MAX);
     if (about === null) return reject('invalid about');
-    peopleList().push({ id: row.op_id, name, about: about || '', createdAt: todayDate() });
+    const prof = personProfileFrom(Object.fromEntries(PERSON_PROFILE_KEYS.filter(k => p[k] !== undefined).map(k => [k, p[k]])), row.op_id);   // v129
+    if (prof.err) return reject(prof.err);
+    peopleList().push(Object.assign({ id: row.op_id, name, about: about || '', createdAt: todayDate() }, prof.set));
     return done(null, true);
   }
 
@@ -12648,13 +12853,17 @@ function applyInboxRow(row) {
     const person = inboxLivePerson(tomb, p.person_id);
     if (!person) return reject('person not found');
     const set = (p.set && typeof p.set === 'object' && !Array.isArray(p.set)) ? p.set : null;
-    if (!set || Object.keys(set).some(k => k !== 'name' && k !== 'about') || !Object.keys(set).length) return reject('invalid set');
+    if (!set || Object.keys(set).some(k => k !== 'name' && k !== 'about' && !PERSON_PROFILE_KEYS.includes(k)) || !Object.keys(set).length) return reject('invalid set');
     const name = inboxText(set.name, INBOX_NAME_MAX);
     const about = inboxText(set.about, INBOX_ABOUT_MAX);
     if (name === null || name === '' || about === null) return reject('invalid set');
-    if ((name === undefined || name === person.name) && (about === undefined || about === (person.about || ''))) return done('already so');
+    const prof = personProfileFrom(Object.fromEntries(PERSON_PROFILE_KEYS.filter(k => set[k] !== undefined).map(k => [k, set[k]])), person.id);   // v129
+    if (prof.err) return reject(prof.err);
+    const changed = Object.keys(prof.set).filter(k => !personSame(person[k], prof.set[k]));
+    if ((name === undefined || name === person.name) && (about === undefined || about === (person.about || '')) && !changed.length) return done('already so');
     if (name !== undefined) person.name = name;
     if (about !== undefined) person.about = about;
+    changed.forEach(k => { person[k] = prof.set[k]; });
     return done(null, true);
   }
 
