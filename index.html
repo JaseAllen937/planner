@@ -902,7 +902,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v127';
+const APP_VERSION = 'v128';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -1464,6 +1464,7 @@ function ensureShape(s) {
   if (!Array.isArray(s.threads)) s.threads = [];
   // v123: logged time (always-run guard; add-only, no seeding, no schema bump)
   if (!Array.isArray(s.timeLog)) s.timeLog = [];
+  if (!Array.isArray(s.timeCats)) s.timeCats = [];   // v128: his own time categories
 
   // ---- v16: Person profiles. personNotes: { [personId]: {who,cares,approach} },
   // field-wise merged (mergePersonNotes, mirroring mergeVirtueNotes). Migrate the
@@ -1582,7 +1583,8 @@ function seedState() {
     contacts: [],
     threads: [],
     personNotes: {},
-    timeLog: []              // v123: logged time
+    timeLog: [],             // v123: logged time
+    timeCats: []             // v128: his own time categories
   };
 }
 
@@ -2298,7 +2300,8 @@ function iGetToCardHtml(card) {
       `<div class="iget-row"><span class="iget-when">${escapeHtml(typeof x.when === 'string' ? x.when : '')}</span>`
       + `<span class="iget-what">${escapeHtml(x.what)}</span></div>`).join('') + '</div>';
   }
-  const y = (Array.isArray(card.yesterday) ? card.yesterday : []).filter(x => typeof x === 'string' && x.trim()).slice(0, 2);
+  // v128: three lines (where the hours went, a line in his own words, what slipped)
+  const y = (Array.isArray(card.yesterday) ? card.yesterday : []).filter(x => typeof x === 'string' && x.trim()).slice(0, 3);
   if (y.length) html += '<div class="iget-head">Yesterday</div><div class="iget-yday">' + y.map(x => `<div>${escapeHtml(x)}</div>`).join('') + '</div>';
   return html;
 }
@@ -8676,7 +8679,65 @@ const TIME_CATS = [
   { id: 'unknown',  label: 'Unknown',    color: '#a9abb3' }
 ];
 const TIME_CAT_IDS = TIME_CATS.map(c => c.id);
-const TIME_NOTE_MAX = 200;
+// v128 (Dec 3, Jase: "my explanation is more important because I can say more details"): his words come first, so
+// there's room for them; a stretch can carry more than one category (the first one counts the hours, the rest are
+// tags); and he can have his own categories (added from the Hub when the tracking bot suggests one and he says yes).
+const TIME_NOTE_MAX = 500;
+const TIME_TAGS_MAX = 3;
+const TIME_CAT_CUSTOM_MAX = 12;
+// A custom category's color is a KEY into this map, never a stored CSS string. A removed one is only hidden, so the
+// time logged under it keeps its name.
+const TIME_CAT_PALETTE = { teal: '#169c8a', indigo: '#5b5fd6', plum: '#9b4f96', olive: '#7a8b2a', brown: '#9a6a3a',
+  slate: '#4f6b8a', rose: '#c2456b', gold: '#b8901a' };
+const TIME_CAT_CUSTOM_ID = /^c-[a-z0-9-]{1,30}$/;
+function timeCatsCustom(withHidden = false) {
+  return asArray(state.timeCats).filter(c => c && typeof c.id === 'string' && TIME_CAT_CUSTOM_ID.test(c.id)
+    && typeof c.label === 'string' && c.label.trim() && (withHidden || !c.hidden))
+    .map(c => ({ id: c.id, label: c.label.trim().slice(0, 24), color: TIME_CAT_PALETTE[c.color] || TIME_CAT_PALETTE.slate,
+      custom: true, hidden: !!c.hidden }));
+}
+// Every category he can pick: the built-in ones, then his own, then Other and Unknown
+function timeCatsAll() {
+  return TIME_CATS.filter(c => c.id !== 'other' && c.id !== 'unknown').concat(timeCatsCustom(),
+    TIME_CATS.filter(c => c.id === 'other' || c.id === 'unknown'));
+}
+function timeCatIds() { return timeCatsAll().map(c => c.id); }
+// The extra categories on a stretch: known ones only, never the first one again, never Unknown
+function timeEntryTags(r) {
+  const known = new Set(TIME_CAT_IDS.concat(timeCatsCustom(true).map(c => c.id)));
+  const out = [];
+  for (const t of asArray(r && r.tags)) {
+    if (typeof t === 'string' && known.has(t) && t !== r.cat && t !== 'unknown' && !out.includes(t)) out.push(t);
+  }
+  return out.slice(0, TIME_TAGS_MAX);
+}
+// The category from his words, when he hasn't picked one himself: whole words, the most hits wins (his own
+// categories first, by the words in their names).
+const TIME_CAT_WORDS = {
+  school: 'class lecture homework hw study studying studied calc calculus csci java quiz exam test essay hist history assignment canvas professor',
+  business: 'recoveriq client clients pilot sales prospect prospects prospecting hvac website websites coding code coded building work working meeting outreach',
+  routine: 'shower showered brush teeth ready chores laundry clean cleaning dishes',
+  meals: 'breakfast lunch dinner ate eating eat food snack cooking cooked',
+  family: 'mom dad sister brother papa family grandma grandpa parents',
+  friends: 'friends friend hung party kickback hanging',
+  exercise: 'gym workout lift lifting run running ran walk walked pushups basketball practice',
+  phone: 'youtube tiktok instagram insta scrolling scrolled phone texting snapchat twitter reddit',
+  rest: 'nap napped tv movie show netflix game gaming games chill chilled chilling relax relaxed relaxing',
+  travel: 'drove drive driving commute uber bus flight',
+  errands: 'store errand errands groceries grocery target walmart bank appointment pharmacy'
+};
+function timeCatFromWords(text) {
+  const words = new Set(String(text || '').toLowerCase().match(/[a-z0-9']+/g) || []);
+  if (!words.size) return null;
+  const lists = timeCatsCustom().map(c => [c.id, c.label.toLowerCase().match(/[a-z0-9']+/g) || []])
+    .concat(Object.entries(TIME_CAT_WORDS).map(([id, w]) => [id, w.split(' ')]));
+  let best = null, bestN = 0;
+  for (const [id, list] of lists) {
+    const n = list.filter(w => words.has(w)).length;
+    if (n > bestN) { best = id; bestN = n; }
+  }
+  return best;
+}
 const TIME_ENTRY_MAX_H = 16;
 const UP_GAP_MIN = 15;              // a gap shorter than this is never asked about or striped
 const UP_DAY_H = 6;                 // the day runs 6 AM to 6 AM
@@ -8688,7 +8749,9 @@ let upView = (() => { try { const v = localStorage.getItem(UP_VIEW_KEY); return 
 let upDate = null;                  // the day the view is on (YYYY-MM-DD); null = the current day
 let upScrolledFor = null;           // the day the grid last scrolled to "now" for
 
-function timeCat(id) { return TIME_CATS.find(c => c.id === id) || TIME_CATS[TIME_CATS.length - 1]; }
+function timeCat(id) {
+  return TIME_CATS.find(c => c.id === id) || timeCatsCustom(true).find(c => c.id === id) || TIME_CATS[TIME_CATS.length - 1];
+}
 function timeLogLive() {
   const tomb = (state.meta && state.meta.tombstones) || {};
   return asArray(state.timeLog).filter(r => r && r.id && typeof r.start === 'string' && typeof r.end === 'string'
@@ -8782,7 +8845,8 @@ function upSegments(date, nowMs = Date.now(), range = null) {
   }
   for (const r of timeLogLive()) {
     const c = timeCat(r.cat);
-    add(Date.parse(r.start), Date.parse(r.end), { kind: 'entry', label: c.label, color: c.color, covers: true, id: r.id,
+    const label = [c.label].concat(timeEntryTags(r).map(t => timeCat(t).label)).join(' + ');   // v128: "Business + Phone"
+    add(Date.parse(r.start), Date.parse(r.end), { kind: 'entry', label, hoursLabel: c.label, color: c.color, covers: true, id: r.id,
       sub: r.note || (r.by && r.by !== 'jase' ? 'From the Hub' : '') });
   }
   for (const it of state.items) {
@@ -8843,7 +8907,8 @@ function upSoFar(date, nowMs = Date.now()) {
     const a = xs[i], b = xs[i + 1];
     if (b <= a) continue;
     const s = segs.find(x => x.start <= a && x.end >= b);
-    const label = s ? (s.kind === 'event' ? 'Events' : s.label) : (b > since ? 'Untracked' : 'Not tracked yet');
+    // v128: a stretch with more than one category counts under the first one
+    const label = s ? (s.kind === 'event' ? 'Events' : (s.hoursLabel || s.label)) : (b > since ? 'Untracked' : 'Not tracked yet');
     const color = s ? (s.kind === 'event' ? '#ff2bd6' : s.color) : null;
     if (s) tracked += b - a; else if (b > since) open += b - a;
     const last = bar[bar.length - 1];
@@ -9063,7 +9128,7 @@ async function fetchTimeGuesses(force) {
     const r = await supaFetch('/time_guesses?select=id,start_at,end_at,cat,note,why&end_at=gte.' + encodeURIComponent(since)
       + '&order=start_at.asc&limit=200', { method: 'GET' });
     const rows = await r.json();
-    if (Array.isArray(rows)) _timeGuesses = rows.filter(g => g && TIME_CAT_IDS.includes(g.cat) && g.cat !== 'unknown');
+    if (Array.isArray(rows)) _timeGuesses = rows.filter(g => g && timeCatIds().includes(g.cat) && g.cat !== 'unknown');
     if (gapState && document.getElementById('gap-sheet').classList.contains('open')) renderGapSheet();
   } catch (e) {
     if (/-> (400|404)/.test(String(e && e.message))) _guessOff = true;   // no time_guesses table yet: off for this session
@@ -9078,15 +9143,18 @@ function openGapSheet(opts) {
     const r = timeLogLive().find(x => x.id === opts.entryId);
     if (!r) return;
     gapState = { mode: 'edit', entryId: r.id, gap: { date: upNightDay(Date.parse(r.start)), start: Date.parse(r.start), end: Date.parse(r.end) },
-      cat: r.cat, note: r.note || '', splitAt: null, n: 0 };
+      cat: r.cat, tags: timeEntryTags(r), auto: false, note: r.note || '', splitAt: null, n: 0 };
   } else {
     // A gap still going on when the sheet opens runs to whenever he answers ("6:15 PM to now").
     const live = opts.gap.end >= Date.now() - 60 * 1000;
-    gapState = { mode: 'gap', gap: Object.assign({}, opts.gap, { live }), cat: null, note: '', splitAt: null, n: opts.n || upAskQueue().length };
+    gapState = { mode: 'gap', gap: Object.assign({}, opts.gap, { live }), cat: null, tags: [], auto: false, note: '', splitAt: null,
+      n: opts.n || upAskQueue().length };
   }
   renderGapSheet();
   sheet.classList.add('open');
   fetchTimeGuesses();
+  const note = document.getElementById('gap-note');   // v128: his words first
+  if (note && gapState.mode === 'gap') note.focus({ preventScroll: true });
 }
 function closeGapSheet(snooze) {
   const sheet = document.getElementById('gap-sheet');
@@ -9113,32 +9181,61 @@ function renderGapSheet() {
     ${guess ? `<button type="button" class="gap-guess" data-gap-act="guess" data-id="${escapeHtml(String(guess.id))}">
       <span class="gap-guess-yes">Yes, ${escapeHtml(timeCat(guess.cat).label)}${guess.note ? ': ' + escapeHtml(guess.note) : ''}</span>
       ${guess.why ? `<span class="gap-guess-why">${escapeHtml(guess.why)}</span>` : ''}</button>` : ''}
-    <div class="gap-cats">${TIME_CATS.filter(c => c.id !== 'unknown').map(c => `
-      <button type="button" class="gap-cat${gapState.cat === c.id ? ' on' : ''}" style="--c:${c.color}" data-gap-act="cat" data-cat="${c.id}" aria-pressed="${gapState.cat === c.id}">
-        <i></i><span>${c.label}</span></button>`).join('')}</div>
-    <label class="gap-note-label" for="gap-note">A few words, if you want</label>
-    <input id="gap-note" class="gap-note" maxlength="${TIME_NOTE_MAX}" placeholder="e.g. drove to Kai's, watched the game" value="${escapeHtml(gapState.note || '')}">
+    <label class="gap-note-label" for="gap-note">In your words</label>
+    <textarea id="gap-note" class="gap-note" rows="3" maxlength="${TIME_NOTE_MAX}" placeholder="e.g. called Vincent about the pilot, then YouTube">${escapeHtml(gapState.note || '')}</textarea>
+    <div id="gap-cats-wrap">${upGapCatsHtml()}</div>
     ${!edit && splits.length ? `<div class="gap-split">
       <label for="gap-split-at">${gapState.splitAt ? 'This part ends at' : 'Did two things?'}</label>
       <select id="gap-split-at"><option value="">${gapState.splitAt ? 'Whole gap' : 'Split it'}</option>
         ${splits.map(t => `<option value="${t}"${gapState.splitAt === t ? ' selected' : ''}>${escapeHtml(upClock(t))}</option>`).join('')}</select></div>` : ''}
     <div class="gap-actions">
-      <button type="button" class="btn btn-primary gap-save" data-gap-act="save"${gapState.cat ? '' : ' disabled'}>${gapState.cat ? (edit ? 'Save' : 'Save') : 'Pick one'}</button>
+      <button type="button" class="btn btn-primary gap-save" data-gap-act="save"${upGapCanSave() ? '' : ' disabled'}>${upGapCanSave() ? 'Save' : 'Say what, or pick one'}</button>
       ${edit ? '<button type="button" class="btn gap-del" data-gap-act="delete">Delete</button>' : '<button type="button" class="btn" data-gap-act="later">Not now</button>'}
     </div>
     ${edit ? '<button type="button" class="gap-link" data-gap-act="cancel">Cancel</button>'
       : '<button type="button" class="gap-link" data-gap-act="unknown">I don\'t remember (saved as Unknown)</button>'}`;
 }
-function upSaveTime(cat, note, guessId) {
-  if (!gapState || !TIME_CAT_IDS.includes(cat)) return;
+// v128: the categories he has picked, in order (the first counts the hours), and the chips that show them
+function upGapChosen() { return gapState && gapState.cat ? [gapState.cat].concat(gapState.tags || []) : []; }
+function upGapCanSave() { return !!(gapState && (gapState.cat || String(gapState.note || '').trim())); }
+function upGapCatsHtml() {
+  const chosen = upGapChosen();
+  const head = gapState.cat && gapState.auto ? 'Picked from your words. Tap another to change it.'
+    : 'Pick one or more. The first one counts the hours.';
+  return `<div class="gap-cats-head">${head}</div>
+    <div class="gap-cats">${timeCatsAll().filter(c => c.id !== 'unknown').map(c => { const i = chosen.indexOf(c.id); return `
+      <button type="button" class="gap-cat${i === 0 ? ' on' : i > 0 ? ' on tag' : ''}${i === 0 && gapState.auto ? ' auto' : ''}" style="--c:${c.color}" data-gap-act="cat" data-cat="${escapeHtml(c.id)}" aria-pressed="${i >= 0}">
+        <i></i><span>${escapeHtml(c.label)}</span>${i > 0 ? '<b class="gap-also">also</b>' : ''}</button>`; }).join('')}</div>`;
+}
+// A tap: replaces a guess from his words; otherwise the first tap counts the hours and more taps add the others.
+// Tapping the first one again takes it off, and the next one counts the hours.
+function upPickCat(id) {
+  const tags = (gapState.tags || []).slice();
+  if (gapState.auto) { gapState.auto = false; if (gapState.cat !== id) { gapState.cat = id; gapState.tags = []; } return; }
+  if (!gapState.cat) { gapState.cat = id; return; }
+  if (gapState.cat === id) { gapState.cat = tags.shift() || null; gapState.tags = tags; return; }
+  const i = tags.indexOf(id);
+  if (i >= 0) tags.splice(i, 1);
+  else if (tags.length < TIME_TAGS_MAX) tags.push(id);
+  gapState.tags = tags;
+}
+function upCleanTags(cat, tags) {
+  const ids = timeCatIds(), out = [];
+  for (const t of asArray(tags)) if (ids.includes(t) && t !== cat && t !== 'unknown' && !out.includes(t)) out.push(t);
+  return out.slice(0, TIME_TAGS_MAX);
+}
+function upSaveTime(cat, note, guessId, tags) {
+  if (!gapState || !timeCatIds().includes(cat)) return;
   if (!Array.isArray(state.timeLog)) state.timeLog = [];
   const clean = String(note || '').trim().slice(0, TIME_NOTE_MAX);
+  const tg = upCleanTags(cat, tags);
   if (gapState.mode === 'edit') {
     const r = state.timeLog.find(x => x && x.id === gapState.entryId);
-    if (r) { r.cat = cat; r.note = clean; r.updatedAt = nowIso(); }
+    if (r) { r.cat = cat; r.note = clean; if (tg.length) r.tags = tg; else delete r.tags; r.updatedAt = nowIso(); }
   } else {
     const g = gapState.gap, end = gapState.splitAt || (g.live ? Math.max(g.end, Date.now()) : g.end);
     const rec = { id: uuid(), start: new Date(g.start).toISOString(), end: new Date(end).toISOString(), cat, note: clean, by: 'jase', createdAt: nowIso() };
+    if (tg.length) rec.tags = tg;
     if (guessId) rec.guess = String(guessId);
     state.timeLog.push(rec);
   }
@@ -9163,13 +9260,36 @@ function gapSheetClick(e) {
   const noteEl = document.getElementById('gap-note');
   if (noteEl) gapState.note = noteEl.value;
   const act = el.dataset.gapAct;
-  if (act === 'cat') { gapState.cat = el.dataset.cat; renderGapSheet(); }
-  else if (act === 'save') { if (gapState.cat) upSaveTime(gapState.cat, gapState.note); }
+  if (act === 'cat') { upPickCat(el.dataset.cat); upGapRefresh(); }
+  else if (act === 'save') {
+    // His words alone are enough: the category comes from them, or Other
+    if (upGapCanSave()) upSaveTime(gapState.cat || timeCatFromWords(gapState.note) || 'other', gapState.note, null, gapState.tags);
+  }
   else if (act === 'guess') { const gs = _timeGuesses.find(x => String(x.id) === el.dataset.id); if (gs) upSaveTime(gs.cat, gs.note || gapState.note, gs.id); }
   else if (act === 'unknown') upSaveTime('unknown', gapState.note);
   else if (act === 'later') closeGapSheet(true);
   else if (act === 'cancel') closeGapSheet(false);
   else if (act === 'delete') upDeleteTime();
+}
+// v128: as he types, the category follows his words until he picks one himself (only the chips redraw, so the
+// cursor stays where it is)
+function gapSheetInput(e) {
+  if (e.target.id !== 'gap-note' || !gapState) return;
+  gapState.note = e.target.value;
+  if (!gapState.cat || gapState.auto) {
+    const g = timeCatFromWords(gapState.note);
+    gapState.cat = g;
+    gapState.auto = !!g;
+    gapState.tags = [];
+  }
+  upGapRefresh();
+}
+// Only the chips and Save redraw, so the text box (and where his cursor is) stays as it is
+function upGapRefresh() {
+  const wrap = document.getElementById('gap-cats-wrap');
+  if (wrap) wrap.innerHTML = upGapCatsHtml();
+  const save = document.querySelector('#gap-panel .gap-save');
+  if (save) { save.disabled = !upGapCanSave(); save.textContent = upGapCanSave() ? 'Save' : 'Say what, or pick one'; }
 }
 function gapSheetChange(e) {
   if (e.target.id !== 'gap-split-at' || !gapState) return;
@@ -11248,7 +11368,9 @@ const MERGE_COLLECTIONS = [
   { key: 'threads',  get: s => s.threads,  set: (s, v) => { s.threads = v; } },
   // v123: time he logged in the "What were you doing?" sheet (and the Hub's). Union by id + tombstones, so an
   // answer on one device is never lost and a delete stays deleted.
-  { key: 'timeLog',  get: s => s.timeLog,  set: (s, v) => { s.timeLog = v; } }
+  { key: 'timeLog',  get: s => s.timeLog,  set: (s, v) => { s.timeLog = v; } },
+  // v128: his own time categories (a removed one is hidden, never deleted)
+  { key: 'timeCats', get: s => s.timeCats, set: (s, v) => { s.timeCats = v; } }
 ];
 
 function blobUpdatedAt(s) {
@@ -12098,7 +12220,9 @@ const INBOX_V104_OPS = ['edit_item', 'delete_item', 'uncomplete_item', 'uncheck_
   'add_person', 'edit_person', 'delete_person', 'log_contact', 'edit_contact', 'delete_contact',
   'restore_contact', 'set_review', 'delete_review',
   // v123: logged time from the Hub
-  'log_time', 'delete_time'];
+  'log_time', 'delete_time',
+  // v128: his own time categories, added from the Hub on his yes (and taken back with Undo)
+  'add_time_cat', 'delete_time_cat'];
 // v110: rows sent together share created_at, so a new person goes in before the
 // conversation logged with them, and removing a person waits for their
 // conversations to go first (Undo sends both at once).
@@ -12644,16 +12768,24 @@ function applyInboxRow(row) {
     if (b - a > TIME_ENTRY_MAX_H * 3600000) return reject('longer than ' + TIME_ENTRY_MAX_H + ' hours');
     if (b > Date.now() + 5 * 60000) return reject('ends in the future');
     if (a < Date.now() - 8 * 86400000) return reject('older than 8 days');
-    if (!TIME_CAT_IDS.includes(p.cat)) return reject('unknown category');
+    if (!timeCatIds().includes(p.cat)) return reject('unknown category');
     const note = inboxText(p.note == null ? '' : p.note, TIME_NOTE_MAX);
     if (note === null) return reject('note too long');
+    let tags = [];   // v128: more categories on the stretch; the first (cat) counts the hours
+    if (p.tags !== undefined && p.tags !== null) {
+      if (!Array.isArray(p.tags)) return reject('tags must be a list');
+      tags = [...new Set(p.tags)];
+      const ids = timeCatIds();
+      if (tags.length > TIME_TAGS_MAX || tags.some(t => typeof t !== 'string' || !ids.includes(t) || t === p.cat || t === 'unknown')) return reject('bad tags');
+    }
     // replaces: a change from the Hub (edit_time) swaps one entry for its changed copy in one step, so the old one
     // never blocks the new one and one Undo swaps them back.
     const rep = p.replaces ? timeLogLive().find(x => x.id === p.replaces) : null;
     if (p.replaces && !rep) return reject('the time it changes is gone');
     if (timeLogLive().some(x => x !== rep && Date.parse(x.start) < b && Date.parse(x.end) > a)) return reject('time already filled in');
-    state.timeLog.push({ id: row.op_id, start: new Date(a).toISOString(), end: new Date(b).toISOString(), cat: p.cat,
-      note: note || '', by: typeof row.source === 'string' && row.source ? row.source : 'hub', createdAt: createdAt.toISOString() });
+    state.timeLog.push(Object.assign({ id: row.op_id, start: new Date(a).toISOString(), end: new Date(b).toISOString(), cat: p.cat,
+      note: note || '', by: typeof row.source === 'string' && row.source ? row.source : 'hub', createdAt: createdAt.toISOString() },
+      tags.length ? { tags } : {}));
     if (rep) {
       tombstone('timeLog', rep.id);
       state.timeLog = state.timeLog.filter(x => !x || x.id !== rep.id);
@@ -12665,6 +12797,30 @@ function applyInboxRow(row) {
     if (!rec) return done('already deleted');
     tombstone('timeLog', rec.id);
     state.timeLog = asArray(state.timeLog).filter(x => !x || x.id !== rec.id);
+    return done(null, true);
+  }
+
+  // ---- v128: his own categories. Removing one only hides it, so time logged under it keeps its name, and Undo
+  // (add with the same id) brings it back. ----
+  if (row.op === 'add_time_cat') {
+    const id = p.cat_id, label = inboxText(p.label, 24);
+    if (typeof id !== 'string' || !TIME_CAT_CUSTOM_ID.test(id)) return reject('invalid cat_id');
+    if (!label) return reject('label: 1 to 24 characters');
+    if (!Array.isArray(state.timeCats)) state.timeCats = [];
+    const color = Object.prototype.hasOwnProperty.call(TIME_CAT_PALETTE, p.color) ? p.color : 'slate';
+    const have = state.timeCats.find(c => c && c.id === id);
+    if (have && !have.hidden) return done('already present');
+    if (timeCatsAll().some(c => c.id !== id && c.label.toLowerCase() === label.toLowerCase())) return reject('a category with that name exists');
+    if (have) { have.hidden = false; have.label = label; have.color = color; have.updatedAt = nowIso(); return done(null, true); }
+    if (timeCatsCustom().length >= TIME_CAT_CUSTOM_MAX) return reject('at most ' + TIME_CAT_CUSTOM_MAX + ' of his own categories');
+    state.timeCats.push({ id, label, color, createdAt: createdAt.toISOString() });
+    return done(null, true);
+  }
+  if (row.op === 'delete_time_cat') {
+    const have = asArray(state.timeCats).find(c => c && c.id === p.cat_id);
+    if (!have || have.hidden) return done('already removed');
+    have.hidden = true;
+    have.updatedAt = nowIso();
     return done(null, true);
   }
 
@@ -13184,6 +13340,7 @@ document.getElementById('up-controls').addEventListener('click', upCalendarClick
 document.getElementById('upcoming-wrap').addEventListener('click', upCalendarClick);
 document.getElementById('gap-sheet').addEventListener('click', gapSheetClick);
 document.getElementById('gap-sheet').addEventListener('change', gapSheetChange);
+document.getElementById('gap-sheet').addEventListener('input', gapSheetInput);
 setInterval(() => { if (document.visibilityState === 'visible') maybeAskGaps(false); }, 60 * 1000);
 
 // Off-track chip: one-tap +1 with a quick visual pulse.

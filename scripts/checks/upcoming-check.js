@@ -212,8 +212,9 @@ const sheetText = page => page.$eval('#gap-panel', e => e.textContent.replace(/\
   await page.evaluate(() => document.querySelector('.up-k-entry[data-id="tl1"]').click());
   check('tapping logged time opens it to change', await sheetOpen(page) && (await sheetText(page)).includes('LOGGED TIME') && (await page.$eval('.gap-cat.on', b => b.dataset.cat)) === 'family');
   await page.click('.gap-cat[data-cat="friends"]');
+  await page.click('.gap-cat[data-cat="family"]');   // v128: a second tap adds; taking the first off makes the next one count
   await page.click('.gap-save');
-  check('a change is saved', await page.evaluate(() => timeLogLive().find(x => x.id === 'tl1').cat) === 'friends');
+  check('a change is saved', await page.evaluate(() => { const r = timeLogLive().find(x => x.id === 'tl1'); return r.cat === 'friends' && !r.tags; }));
   await page.evaluate(() => document.querySelector('.up-k-entry[data-id="tl1"]').click());
   await page.click('[data-gap-act="delete"]');
   check('a delete is kept as deleted (tombstone)', await page.evaluate(() => !timeLogLive().some(x => x.id === 'tl1') && !!state.meta.tombstones['timeLog:tl1']));

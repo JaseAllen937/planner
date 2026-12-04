@@ -31,9 +31,10 @@ const check = (name, ok, extra) => { if (ok) { pass++; console.log('PASS ' + nam
   check('the headline and the note still show', r.sub === 'CSCI final prep today, HIST post tonight.' && r.note === 'Headphones on for the drill.');
   r = await show({ line: 'A light day.', items: ['Gather my graded Calc tests', 'Gym at 5'], note: '' });
   check('a card from before v125 (plain lines) still shows, as rows', JSON.stringify(r.rows) === JSON.stringify([['', 'Gather my graded Calc tests'], ['', 'Gym at 5']]) && r.note === null && !r.heads.includes('Yesterday'), JSON.stringify(r));
-  r = await show({ line: 'x', items: [{ when: '<b>9am</b>', what: '<img src=x onerror=alert(1)>' }, { when: '1pm' }, 'six', 'seven', 'eight', 'nine', 'ten'], yesterday: ['<i>y</i>', 'two', 'three'] });
+  const APP_VERSION_SEEN = await page.evaluate(() => APP_VERSION.slice(1));
+  r = await show({ line: 'x', items: [{ when: '<b>9am</b>', what: '<img src=x onerror=alert(1)>' }, { when: '1pm' }, 'six', 'seven', 'eight', 'nine', 'ten'], yesterday: ['<i>y</i>', 'two', 'three', 'four'] });
   check('nothing in a card can inject markup', !r.html.includes('<img') && !r.html.includes('<b>') && !r.html.includes('<i>'), r.html);
-  check('at most 5 rows and 2 Yesterday lines; a row needs its what', r.rows.length === 5 && r.yday.length === 2 && r.rows[1][1] === 'six', JSON.stringify(r.rows));
+  check('at most 5 rows and 3 Yesterday lines (v128: hours, his words, what slipped); a row needs its what', r.rows.length === 5 && r.yday.length === (Number(APP_VERSION_SEEN) >= 128 ? 3 : 2) && r.rows[1][1] === 'six', JSON.stringify(r.rows));
   r = await show(null);
   check('no card: today’s to-dos as before', r.open && r.sub.includes('I have to'));
   const sw = await (await page.request.get(url.replace(/index\.html$/, 'sw.js'))).text();
