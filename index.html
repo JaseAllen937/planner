@@ -414,6 +414,7 @@
     <div class="action-title" id="action-title">Item</div>
     <button type="button" class="action-btn primary" id="action-done">Mark done</button>
     <button type="button" class="action-btn danger" id="action-skip">Skip today</button>
+    <button type="button" class="action-btn" id="action-didnt" hidden>I didn't do this</button>
     <button type="button" class="action-btn" id="action-edit">Edit</button>
     <button type="button" class="action-btn cancel" id="action-cancel">Cancel</button>
   </div>
@@ -902,7 +903,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v129';
+const APP_VERSION = 'v130';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -1465,6 +1466,7 @@ function ensureShape(s) {
   // v123: logged time (always-run guard; add-only, no seeding, no schema bump)
   if (!Array.isArray(s.timeLog)) s.timeLog = [];
   if (!Array.isArray(s.timeCats)) s.timeCats = [];   // v128: his own time categories
+  if (!Array.isArray(s.notDone)) s.notDone = [];     // v130: to-dos he said he didn't do at their time
 
   // ---- v16: Person profiles. personNotes: { [personId]: {who,cares,approach} },
   // field-wise merged (mergePersonNotes, mirroring mergeVirtueNotes). Migrate the
@@ -1584,7 +1586,8 @@ function seedState() {
     threads: [],
     personNotes: {},
     timeLog: [],             // v123: logged time
-    timeCats: []             // v128: his own time categories
+    timeCats: [],            // v128: his own time categories
+    notDone: []              // v130: to-dos he said he didn't do at their time
   };
 }
 
@@ -3977,7 +3980,20 @@ function openActionSheet(kind, id) {
     doneBtn.textContent = isCompletedToday(id) ? 'Mark not done' : 'Mark done';
     skipBtn.textContent = isSkippedToday(id)   ? 'Unskip'        : 'Skip today';
   }
+  // v130: anything with a time that has started, not done and not already said no to: say what happened instead
+  const didntBtn = document.getElementById('action-didnt');
+  if (didntBtn) {
+    const w = kind === 'item' ? itemWindow(ref) : null;
+    didntBtn.hidden = !(w && w.start <= Date.now() && !itemDoneAny(ref) && !itemSaidNo(ref));
+  }
   actionSheet.classList.add('open');
+}
+
+function handleActionDidnt() {
+  if (!actionContext || actionContext.kind !== 'item') return;
+  const it = state.items.find(i => i.id === actionContext.id);
+  closeActionSheet();
+  if (it) openInstead(it, false);
 }
 
 function closeActionSheet() {
@@ -4067,7 +4083,8 @@ function next3Rows(date, nowMin) {
       const end = start == null ? null : start + Math.max(15, Math.round((Number(it.duration) || 0) * 60));
       const past = isToday && end != null && end <= nowMin;
       const block = kind === 'timed' && NEXT3_PLAN_BLOCK.test(it.notes || '');
-      return { it, kind, done, past, block, start, end };
+      const didnt = !done && itemSaidNo(it);   // v130: he said he didn't do it at its time
+      return { it, kind, done, past, block, start, end, didnt };
     });
   // A done to-do sinks to the bottom; a done event keeps its place in the day (v118).
   const rank = r => r.done && r.it.trackCompletion ? 5 : ({ due: 0, allday: 1, timed: 2, todo: 3 })[r.kind];
@@ -4136,6 +4153,7 @@ function agRowHtml(r, opts) {
   }
   if (r.done) meta.push('Done');
   else if (r.skipped) meta.push('Skipped');
+  else if (r.didnt) meta.push(it.trackCompletion ? 'Not done at its time' : "Didn't happen");   // v130
   if (o.label) meta.push(escapeHtml(o.label));
   const cls = ['ag-row', `ag-k-${r.kind}`];
   if (r.block) cls.push('ag-block');
@@ -6013,7 +6031,8 @@ function applyResetClears(ticks) {
   const vault = (state.vault && typeof state.vault === 'object')       ? state.vault    : (state.vault = {});
   if (ticks.completions) {
     tombstoneAll('completions', state.completions); tombstoneAll('missed', state.missed);
-    state.completions = []; state.missed = [];
+    tombstoneAll('notDone', asArray(state.notDone));   // v130
+    state.completions = []; state.missed = []; state.notDone = [];
     // items[] is structure, not history — leaving it untouched keeps past dated
     // to-dos exactly as they are (they do not reappear as pending).
   }
@@ -9022,6 +9041,84 @@ function upFocusPieces(start, end, pauses) {
   return out;
 }
 
+// ---- v130 (Dec 4): "Did you do this?" ----
+// Jase, Dec 4: "if a to-do passes without being completed it should ask a question, did you do this and if you click
+// no then it asks what you did instead. Because I did not do studying in the timeframe but I cannt change it to what
+// i did easily." A to-do with a time (a study session's recommended time, a to-do's own time, or an older study
+// block) asks once its time is over, yesterday's and today's:
+// - Yes: checked off at its time, and that time is logged as the to-do (only where nothing else is logged).
+// - Did it at another time: checked off now; its time stays open for "What were you doing?".
+// - No: marked not done there (state.notDone, never a Skip, so it stays on his list and Done later still wins), and
+//   "What did you do instead?" logs his words over its time (insteadOf links the stretch to the to-do).
+// Any past timed thing, an event too, has "I didn't do this" in its sheet, so the plan never stands in for what
+// happened: an event he didn't do stops counting as accounted-for time.
+// Same day, Jase: "the what are you doing that pops up ... be able to see like what my task and to-dos are ... so it
+// can kind of like build a picture better": the sheet lists the to-dos around that time, one tap to fill it in (the
+// stretch keeps a link to the to-do: todo).
+const DIDIT_MIN_PIECE = 5;   // minutes; a sliver shorter than this isn't logged
+const UP_TODO_CHIPS = 6;
+
+// When a dated item was meant to happen: {start, end, at}, or null for one with no time
+function itemWindow(it) {
+  if (!it || typeof it.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(it.date)) return null;
+  if (it.trackCompletion && INBOX_HHMM.test(it.suggestTime || '')) {
+    const s = upAt(it.date, it.suggestTime);
+    return { start: s, end: s + (Number(it.suggestMin) > 0 ? Number(it.suggestMin) : 60) * 60000, at: it.suggestTime };
+  }
+  if (INBOX_HHMM.test(it.time || '')) {
+    const s = upAt(it.date, it.time);
+    return { start: s, end: s + Math.max(15, Math.round((Number(it.duration) || 0) * 60)) * 60000, at: it.time };
+  }
+  return null;
+}
+function itemDoneAny(it) { return it.trackCompletion ? state.completions.some(c => c.ref_id === it.id) : eventDone(it.id); }
+function notDoneLive() {
+  const tomb = (state.meta && state.meta.tombstones) || {};
+  return asArray(state.notDone).filter(r => r && r.id && typeof r.ref_id === 'string' && !isTombstoned(tomb, 'notDone', r));
+}
+const upOverlaps = (r, w) => Date.parse(r.start) < w.end && Date.parse(r.end) > w.start;
+// He said he didn't do it at its time: No in the app (for its date), or time logged instead of it (the Hub's too)
+function itemSaidNo(it) {
+  if (!it) return false;
+  if (notDoneLive().some(r => r.ref_id === it.id && r.date === it.date)) return true;
+  const w = itemWindow(it);
+  return timeLogLive().some(r => r.insteadOf === it.id && (w ? upOverlaps(r, w) : ymd(new Date(Date.parse(r.start))) === it.date));
+}
+// He already logged that time as this to-do
+function itemLogged(it, w) { return timeLogLive().some(r => r.todo === it.id && upOverlaps(r, w)); }
+function writeNotDone(it) {
+  if (!Array.isArray(state.notDone)) state.notDone = [];
+  if (notDoneLive().some(r => r.ref_id === it.id && r.date === it.date)) return;
+  state.notDone.push({ id: uuid(), ref_id: it.id, date: it.date, createdAt: nowIso() });
+}
+// Timed to-dos whose time is over and that he hasn't answered (done, skipped, said no, or logged as it), oldest first
+function didItQueue(nowMs = Date.now()) {
+  const from = addDays(upNightDay(nowMs), -1);
+  return state.items.filter(it => it && it.title && typeof it.date === 'string' && it.date >= from
+      && (it.trackCompletion || isPlanBlock(it)))
+    .map(it => ({ it, w: itemWindow(it) }))
+    .filter(x => x.w && x.w.end <= nowMs && !itemDoneAny(x.it) && !findMissed(x.it.id, x.it.date)
+      && !itemSaidNo(x.it) && !itemLogged(x.it, x.w))
+    .sort((a, b) => a.w.start - b.w.start);
+}
+// The parts of [a, b) nothing accounts for yet (sleep, focus, logged time, events he didn't say no to), 5 minutes+
+function upUncovered(a, b, nowMs = Date.now()) {
+  b = Math.min(b, nowMs);
+  if (!(b > a)) return [];
+  const cov = [];
+  for (const d of new Set([upNightDay(a), upNightDay(b - 1)])) {
+    for (const s of upSegments(d, nowMs)) if (s.covers && s.start < b && s.end > a) cov.push([Math.max(s.start, a), Math.min(s.end, b)]);
+  }
+  cov.sort((x, y) => x[0] - y[0]);
+  const out = [];
+  let cur = a;
+  for (const [x, y] of cov) { if (x > cur) out.push([cur, x]); cur = Math.max(cur, y); }
+  if (cur < b) out.push([cur, b]);
+  return out.filter(([x, y]) => y - x >= DIDIT_MIN_PIECE * 60000);
+}
+// The category a to-do's time goes under: from its words, School for a study session, else Other
+function itemTimeCat(it) { return timeCatFromWords(it.title) || (isStudyTodo(it) || isPlanBlock(it) ? 'school' : 'other'); }
+
 // Everything in one day's window, as blocks. covers: counts as time accounted for (once it's past).
 function upSegments(date, nowMs = Date.now(), range = null) {
   const ws = range ? range.start : upDayStart(date), we = range ? range.end : upDayEnd(date);
@@ -9057,12 +9154,15 @@ function upSegments(date, nowMs = Date.now(), range = null) {
     if (!it.trackCompletion && it.time) {
       const s = upAt(it.date, it.time), e = s + Math.max(15, Math.round((Number(it.duration) || 0) * 60)) * 60000;
       const done = eventDone(it.id);
-      add(s, e, { kind: 'event', label: it.title || '', sub: done ? 'Done' : '', covers: true, id: it.id, prio: it.priority || 'normal', done });
+      const didnt = !done && itemSaidNo(it);   // v130: what he didn't do never stands in for what he did
+      add(s, e, { kind: 'event', label: it.title || '', sub: done ? 'Done' : didnt ? "Didn't happen" : '', covers: !didnt, id: it.id,
+        prio: it.priority || 'normal', done, didnt });
     } else if (it.trackCompletion && it.suggestTime && INBOX_HHMM.test(it.suggestTime)) {
       const s = upAt(it.date, it.suggestTime), mins = Number(it.suggestMin) > 0 ? Number(it.suggestMin) : 60;
       const done = state.completions.some(c => c.ref_id === it.id);
-      add(s, s + mins * 60000, { kind: 'plan', label: it.title || '', sub: done ? 'Done' : 'Suggested ' + fmt12(it.suggestTime),
-        color: '#3d7bf2', covers: false, id: it.id, done });
+      const didnt = !done && itemSaidNo(it);
+      add(s, s + mins * 60000, { kind: 'plan', label: it.title || '', sub: done ? 'Done' : didnt ? "Didn't happen" : 'Suggested ' + fmt12(it.suggestTime),
+        color: '#3d7bf2', covers: false, id: it.id, done, didnt });
     }
   }
   return segs;
@@ -9189,6 +9289,7 @@ function upBlockHtml(b, hourPx, date) {
   const act = b.kind === 'entry' ? 'entry' : (b.kind === 'event' || b.kind === 'plan') ? 'item' : '';
   const cls = ['up-blk', 'up-k-' + b.kind];
   if (b.done) cls.push('up-done');
+  if (b.didnt) cls.push('up-didnt');
   if (b.kind === 'event' && b.prio !== 'normal') cls.push('up-prio-' + b.prio);
   const style = b.kind === 'event' ? pos
     : b.kind === 'plan' ? `${pos};--c:${b.color}`
@@ -9307,7 +9408,7 @@ function upCalendarClick(e) {
 }
 
 // ---- The fill-in sheet: "What were you doing?" ----
-let gapState = null;          // { mode: 'gap'|'edit', gap, entryId, cat, note, splitAt, guessId, n }
+let gapState = null;          // { mode: 'gap'|'edit'|'didit'|'instead', gap, entryId, item, pieces, cat, note, todo, splitAt, n }
 let gapSnoozed = false;       // "Not now": hidden until the app is opened again
 let _timeGuesses = [];        // from Supabase time_guesses; memory only
 let _guessAt = 0, _guessOff = false;
@@ -9346,12 +9447,13 @@ function openGapSheet(opts) {
     const r = timeLogLive().find(x => x.id === opts.entryId);
     if (!r) return;
     gapState = { mode: 'edit', entryId: r.id, gap: { date: upNightDay(Date.parse(r.start)), start: Date.parse(r.start), end: Date.parse(r.end) },
-      cat: r.cat, tags: timeEntryTags(r), auto: false, note: r.note || '', splitAt: null, n: 0 };
+      cat: r.cat, tags: timeEntryTags(r), auto: false, note: r.note || '', splitAt: null, n: 0,
+      todo: typeof r.todo === 'string' ? r.todo : null };
   } else {
     // A gap still going on when the sheet opens runs to whenever he answers ("6:15 PM to now").
     const live = opts.gap.end >= Date.now() - 60 * 1000;
     gapState = { mode: 'gap', gap: Object.assign({}, opts.gap, { live }), cat: null, tags: [], auto: false, note: '', splitAt: null,
-      n: opts.n || upAskQueue().length };
+      n: opts.n || upAskQueue().length, todo: null };
   }
   renderGapSheet();
   sheet.classList.add('open');
@@ -9362,30 +9464,151 @@ function openGapSheet(opts) {
 function closeGapSheet(snooze) {
   const sheet = document.getElementById('gap-sheet');
   if (sheet) sheet.classList.remove('open');
-  if (snooze && gapState && gapState.mode === 'gap') gapSnoozed = true;
+  if (snooze && gapState && gapState.mode !== 'edit') gapSnoozed = true;
   gapState = null;
+}
+// v130: "Did you do this?" for one to-do whose time is over
+function openDidIt(it, n) {
+  const sheet = document.getElementById('gap-sheet');
+  if (!sheet || !itemWindow(it)) return;
+  gapState = { mode: 'didit', item: it.id, n: n || 1 };
+  renderGapSheet();
+  sheet.classList.add('open');
+}
+// v130: "What did you do instead?": marks it not done there, then asks about its time (the part nothing else covers)
+function openInstead(it, fromQueue) {
+  const sheet = document.getElementById('gap-sheet');
+  const w = itemWindow(it);
+  if (!sheet || !w) return;
+  writeNotDone(it);
+  saveState();
+  const pieces = upUncovered(w.start, w.end);
+  if (!pieces.length) {
+    if (sheet.classList.contains('open')) closeGapSheet(false);
+    render();
+    toast('Marked not done. That time is already filled in.');
+    if (fromQueue) maybeAskGaps(true);
+    return;
+  }
+  const a = pieces[0][0], b = pieces[pieces.length - 1][1];
+  gapState = { mode: 'instead', item: it.id, title: String(it.title || ''), pieces, gap: { date: upNightDay(a), start: a, end: b },
+    cat: null, tags: [], auto: false, note: '', splitAt: null, n: 0, todo: null };
+  renderGapSheet();
+  sheet.classList.add('open');
+  const note = document.getElementById('gap-note');
+  if (note) note.focus({ preventScroll: true });
+}
+function upDayWord(date) {
+  const today = upNightDay();
+  return date === today ? 'Today, ' : date === addDays(today, -1) ? 'Yesterday, '
+    : parseYmd(date).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) + ', ';
+}
+function renderDidIt(panel) {
+  const it = state.items.find(x => x && x.id === gapState.item), w = it && itemWindow(it);
+  if (!w) { closeGapSheet(false); return; }
+  const kind = isStudyTodo(it) ? 'Study session' : isPlanBlock(it) ? 'Study block' : 'To-do';
+  panel.innerHTML = `
+    <div class="gap-top"><span class="gap-count">TO-DO 1 OF ${Math.max(1, gapState.n)}</span><span class="gap-since">Its time is over</span></div>
+    <h2>Did you do this?</h2>
+    <div class="didit-item"><span class="didit-kind">${kind}</span><strong>${escapeHtml(it.title || '')}</strong>
+      <span class="didit-when">${escapeHtml(upDayWord(it.date) + upRange(w.start, w.end))} · ${upLen(w.end - w.start)}</span></div>
+    <div class="gap-actions">
+      <button type="button" class="btn btn-primary" data-gap-act="did-yes">Yes</button>
+      <button type="button" class="btn" data-gap-act="did-no">No</button>
+    </div>
+    <button type="button" class="gap-link" data-gap-act="did-other">Did it, at another time</button>
+    <button type="button" class="gap-link" data-gap-act="later">Not now</button>`;
+}
+function didItAnswer(act) {
+  const it = state.items.find(x => x && x.id === gapState.item), w = it && itemWindow(it);
+  if (!w) { closeGapSheet(false); return; }
+  if (act === 'did-no') { openInstead(it, true); return; }
+  if (act === 'did-yes') {   // done at its time, and its time logged as it where nothing else is
+    writeCompletion(it.id, 'item', w.at, { at: new Date(w.start).toISOString() });
+    if (!Array.isArray(state.timeLog)) state.timeLog = [];
+    const cat = itemTimeCat(it), note = String(it.title || '').trim().slice(0, TIME_NOTE_MAX);
+    for (const [a, b] of upUncovered(w.start, w.end)) {
+      state.timeLog.push({ id: uuid(), start: new Date(a).toISOString(), end: new Date(b).toISOString(), cat, note, by: 'jase',
+        todo: it.id, createdAt: nowIso() });
+    }
+  } else if (act === 'did-other') {
+    writeCompletion(it.id, 'item', w.at);
+  }
+  saveState();
+  closeGapSheet(false);
+  render();
+  maybeAskGaps(true);
+}
+// v130: his to-dos around that time (checked off in it first, then planned in it, then the rest of that day's open
+// ones), for one tap
+function upTodoChoices(g, skip) {
+  const days = new Set([g.date, ymd(new Date(g.start)), ymd(new Date(Math.max(g.start, g.end - 1)))]);
+  const out = [];
+  for (const it of state.items) {
+    if (!it || !it.title || it.id === skip || !days.has(it.date) || !(it.trackCompletion || isPlanBlock(it))) continue;
+    const w = itemWindow(it), done = itemDoneAny(it);
+    const near = !!w && w.start < g.end && w.end > g.start;
+    const doneIn = done && state.completions.some(c => c.ref_id === it.id && Date.parse(c.completed_at) >= g.start && Date.parse(c.completed_at) < g.end);
+    if ((done && !doneIn && !near) || (!doneIn && (itemSaidNo(it) || findMissed(it.id, it.date)))) continue;
+    out.push({ it, rank: doneIn ? 0 : near ? 1 : 2, t: w ? w.start : Infinity });
+  }
+  return out.sort((a, b) => a.rank - b.rank || a.t - b.t || String(a.it.title).localeCompare(String(b.it.title)))
+    .slice(0, UP_TODO_CHIPS).map(x => x.it);
+}
+function upTodoChipsHtml() {
+  const list = upTodoChoices(gapState.gap, gapState.item);
+  if (gapState.todo && !list.some(it => it.id === gapState.todo)) {
+    const it = state.items.find(x => x && x.id === gapState.todo);
+    if (it) list.unshift(it);
+  }
+  if (!list.length) return '';
+  return `<div class="gap-todos-wrap"><div class="gap-cats-head">From your list. Tap the one you were on.</div>
+    <div class="gap-todos">${list.map(it => {
+      const w = itemWindow(it), on = gapState.todo === it.id;
+      const sub = [w ? fmt12(w.at) : '', itemDoneAny(it) ? 'done' : ''].filter(Boolean).join(' · ');
+      return `<button type="button" class="gap-todo${on ? ' on' : ''}" data-gap-act="todo" data-id="${escapeHtml(String(it.id))}" aria-pressed="${on}">
+        <span>${escapeHtml(it.title)}</span>${sub ? `<small>${escapeHtml(sub)}</small>` : ''}</button>`; }).join('')}</div></div>`;
+}
+// A tap fills his words with the to-do (added to what he already wrote) and links the stretch to it; again unlinks
+function upPickTodo(id) {
+  const it = state.items.find(x => x && x.id === id);
+  if (!it) return;
+  if (gapState.todo === id) { gapState.todo = null; return; }
+  gapState.todo = id;
+  const t = String(it.title || '').trim(), cur = String(gapState.note || '').trim();
+  if (!cur || cur === gapState.todoText) gapState.note = t.slice(0, TIME_NOTE_MAX);
+  else if (!cur.toLowerCase().includes(t.toLowerCase())) gapState.note = (cur + ', ' + t).slice(0, TIME_NOTE_MAX);
+  gapState.todoText = t;
+  if (!gapState.cat || gapState.auto) {
+    const c = timeCatFromWords(gapState.note) || itemTimeCat(it);
+    gapState.cat = c; gapState.auto = !!c; gapState.tags = [];
+  }
 }
 function renderGapSheet() {
   const panel = document.getElementById('gap-panel');
   if (!panel || !gapState) return;
-  const g = gapState.gap, edit = gapState.mode === 'edit';
+  if (gapState.mode === 'didit') { renderDidIt(panel); return; }
+  const g = gapState.gap, edit = gapState.mode === 'edit', instead = gapState.mode === 'instead';
   const today = upNightDay();
   const dayWord = g.date === today ? '' : g.date === addDays(today, -1) ? 'Yesterday, ' : parseYmd(g.date).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) + ', ';
   const end = gapState.splitAt || (g.live ? Date.now() : g.end);
-  const rangeText = gapState.splitAt || !g.live ? upRange(g.start, end) : `${upClock(g.start)} to now`;
-  const guess = edit ? null : upGuessFor(g);
+  const rangeText = instead ? gapState.pieces.map(([a, b]) => upRange(a, b)).join(', ')
+    : gapState.splitAt || !g.live ? upRange(g.start, end) : `${upClock(g.start)} to now`;
+  const lenMs = instead ? gapState.pieces.reduce((n, [a, b]) => n + b - a, 0) : end - g.start;
+  const guess = edit || instead ? null : upGuessFor(g);
   const splits = [];
-  for (let t = g.start + 15 * 60000; t <= g.end - 15 * 60000; t += 15 * 60000) splits.push(t);
+  if (!instead) for (let t = g.start + 15 * 60000; t <= g.end - 15 * 60000; t += 15 * 60000) splits.push(t);
   panel.innerHTML = `
-    <div class="gap-top"><span class="gap-count">${edit ? 'LOGGED TIME' : `GAP 1 OF ${Math.max(1, gapState.n)}`}</span>
-      <span class="gap-since">${edit ? 'Change it or delete it' : 'Since you last opened AgendaAI'}</span></div>
-    <h2>What were you doing?</h2>
-    <div class="gap-range">${escapeHtml(dayWord + rangeText)} · ${upLen(end - g.start)}</div>
+    <div class="gap-top"><span class="gap-count">${edit ? 'LOGGED TIME' : instead ? 'NOT DONE' : `GAP 1 OF ${Math.max(1, gapState.n)}`}</span>
+      <span class="gap-since">${edit ? 'Change it or delete it' : instead ? escapeHtml(gapState.title) : 'Since you last opened AgendaAI'}</span></div>
+    <h2>${instead ? 'What did you do instead?' : 'What were you doing?'}</h2>
+    <div class="gap-range">${escapeHtml(dayWord + rangeText)} · ${upLen(lenMs)}</div>
     ${guess ? `<button type="button" class="gap-guess" data-gap-act="guess" data-id="${escapeHtml(String(guess.id))}">
       <span class="gap-guess-yes">Yes, ${escapeHtml(timeCat(guess.cat).label)}${guess.note ? ': ' + escapeHtml(guess.note) : ''}</span>
       ${guess.why ? `<span class="gap-guess-why">${escapeHtml(guess.why)}</span>` : ''}</button>` : ''}
     <label class="gap-note-label" for="gap-note">In your words</label>
     <textarea id="gap-note" class="gap-note" rows="3" maxlength="${TIME_NOTE_MAX}" placeholder="e.g. called Vincent about the pilot, then YouTube">${escapeHtml(gapState.note || '')}</textarea>
+    ${upTodoChipsHtml()}
     <div id="gap-cats-wrap">${upGapCatsHtml()}</div>
     ${!edit && splits.length ? `<div class="gap-split">
       <label for="gap-split-at">${gapState.splitAt ? 'This part ends at' : 'Did two things?'}</label>
@@ -9432,18 +9655,32 @@ function upSaveTime(cat, note, guessId, tags) {
   if (!Array.isArray(state.timeLog)) state.timeLog = [];
   const clean = String(note || '').trim().slice(0, TIME_NOTE_MAX);
   const tg = upCleanTags(cat, tags);
+  const todo = cat !== 'unknown' && gapState.todo && state.items.some(x => x && x.id === gapState.todo) ? gapState.todo : null;
   if (gapState.mode === 'edit') {
     const r = state.timeLog.find(x => x && x.id === gapState.entryId);
-    if (r) { r.cat = cat; r.note = clean; if (tg.length) r.tags = tg; else delete r.tags; r.updatedAt = nowIso(); }
+    if (r) {
+      r.cat = cat; r.note = clean; if (tg.length) r.tags = tg; else delete r.tags;
+      if (todo) r.todo = todo; else delete r.todo;
+      r.updatedAt = nowIso();
+    }
+  } else if (gapState.mode === 'instead') {   // v130: one stretch per open part of its time, each linked to it
+    for (const [a, b] of gapState.pieces) {
+      const rec = { id: uuid(), start: new Date(a).toISOString(), end: new Date(b).toISOString(), cat, note: clean, by: 'jase',
+        insteadOf: gapState.item, createdAt: nowIso() };
+      if (tg.length) rec.tags = tg;
+      if (todo) rec.todo = todo;
+      state.timeLog.push(rec);
+    }
   } else {
     const g = gapState.gap, end = gapState.splitAt || (g.live ? Math.max(g.end, Date.now()) : g.end);
     const rec = { id: uuid(), start: new Date(g.start).toISOString(), end: new Date(end).toISOString(), cat, note: clean, by: 'jase', createdAt: nowIso() };
     if (tg.length) rec.tags = tg;
     if (guessId) rec.guess = String(guessId);
+    if (todo) rec.todo = todo;
     state.timeLog.push(rec);
   }
   saveState();
-  const wasGap = gapState.mode === 'gap';
+  const wasGap = gapState.mode !== 'edit';
   closeGapSheet(false);
   render();
   if (wasGap) maybeAskGaps(true);
@@ -9463,6 +9700,8 @@ function gapSheetClick(e) {
   const noteEl = document.getElementById('gap-note');
   if (noteEl) gapState.note = noteEl.value;
   const act = el.dataset.gapAct;
+  if (act === 'did-yes' || act === 'did-no' || act === 'did-other') { didItAnswer(act); return; }
+  if (act === 'todo') { upPickTodo(el.dataset.id); renderGapSheet(); return; }
   if (act === 'cat') { upPickCat(el.dataset.cat); upGapRefresh(); }
   else if (act === 'save') {
     // His words alone are enough: the category comes from them, or Other
@@ -9510,6 +9749,8 @@ function maybeAskGaps(afterSave) {
   if (document.querySelector('.modal.open')) return;
   if (state.activeFocus && state.activeFocus.start && !state.activeFocus.pausedAt) return;
   if (typeof shouldShowMorningPopup === 'function' && shouldShowMorningPopup() && morningDismissedFor !== todayDate()) return;
+  const dq = didItQueue();   // v130: to-dos whose time is over come first, so a No can fill in their time
+  if (dq.length) { openDidIt(dq[0].it, dq.length); return; }
   const q = upAskQueue();
   if (!q.length) return;
   openGapSheet({ mode: 'gap', gap: q[0], n: q.length });
@@ -11573,7 +11814,9 @@ const MERGE_COLLECTIONS = [
   // answer on one device is never lost and a delete stays deleted.
   { key: 'timeLog',  get: s => s.timeLog,  set: (s, v) => { s.timeLog = v; } },
   // v128: his own time categories (a removed one is hidden, never deleted)
-  { key: 'timeCats', get: s => s.timeCats, set: (s, v) => { s.timeCats = v; } }
+  { key: 'timeCats', get: s => s.timeCats, set: (s, v) => { s.timeCats = v; } },
+  // v130: "No" to "Did you do this?" (union by id + tombstones, so his answer on one device holds on the other)
+  { key: 'notDone',  get: s => s.notDone,  set: (s, v) => { s.notDone = v; } }
 ];
 
 function blobUpdatedAt(s) {
@@ -12987,6 +13230,11 @@ function applyInboxRow(row) {
       const ids = timeCatIds();
       if (tags.length > TIME_TAGS_MAX || tags.some(t => typeof t !== 'string' || !ids.includes(t) || t === p.cat || t === 'unknown')) return reject('bad tags');
     }
+    // v130: instead_of (the to-do he didn't do then) and todo (the to-do the time was): live items only
+    const linkOf = k => p[k] == null ? null : (typeof p[k] === 'string' && state.items.some(i => i && i.id === p[k]) ? p[k] : undefined);
+    const insteadOf = linkOf('instead_of'), todoId = linkOf('todo');
+    if (insteadOf === undefined || todoId === undefined) return reject('unknown to-do');
+    if (insteadOf && insteadOf === todoId) return reject('instead_of and todo are the same to-do');
     // replaces: a change from the Hub (edit_time) swaps one entry for its changed copy in one step, so the old one
     // never blocks the new one and one Undo swaps them back.
     const rep = p.replaces ? timeLogLive().find(x => x.id === p.replaces) : null;
@@ -12994,7 +13242,7 @@ function applyInboxRow(row) {
     if (timeLogLive().some(x => x !== rep && Date.parse(x.start) < b && Date.parse(x.end) > a)) return reject('time already filled in');
     state.timeLog.push(Object.assign({ id: row.op_id, start: new Date(a).toISOString(), end: new Date(b).toISOString(), cat: p.cat,
       note: note || '', by: typeof row.source === 'string' && row.source ? row.source : 'hub', createdAt: createdAt.toISOString() },
-      tags.length ? { tags } : {}));
+      tags.length ? { tags } : {}, insteadOf ? { insteadOf } : {}, todoId ? { todo: todoId } : {}));
     if (rep) {
       tombstone('timeLog', rep.id);
       state.timeLog = state.timeLog.filter(x => !x || x.id !== rep.id);
@@ -13742,6 +13990,7 @@ document.getElementById('cal-today').addEventListener('click', () => {
 document.getElementById('action-done').addEventListener('click', handleActionDone);
 document.getElementById('action-skip').addEventListener('click', handleActionSkip);
 document.getElementById('action-edit').addEventListener('click', handleActionEdit);
+document.getElementById('action-didnt').addEventListener('click', handleActionDidnt);
 document.getElementById('action-cancel').addEventListener('click', closeActionSheet);
 actionSheet.addEventListener('click', e => {
   if (e.target === actionSheet) closeActionSheet();

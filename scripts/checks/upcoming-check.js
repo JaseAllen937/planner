@@ -290,7 +290,7 @@ const sheetText = page => page.$eval('#gap-panel', e => e.textContent.replace(/\
   await page.clock.runFor(4000);
   for (let i = 0; i < 30 && !net.events.some(e => e.kind === 'save'); i++) await new Promise(r => setTimeout(r, 100));
   const saves = net.events.filter(e => e.kind === 'save');
-  check('each save is logged with the app version and the copy it wrote', saves.length >= 1 && /^v12\d\|\d{4}-\d\d-\d\dT/.test(saves[saves.length - 1].ref) && ['phone', 'computer'].includes(saves[0].device), JSON.stringify(net.events));
+  check('each save is logged with the app version and the copy it wrote', saves.length >= 1 && /^v1\d\d\|\d{4}-\d\d-\d\dT/.test(saves[saves.length - 1].ref) && ['phone', 'computer'].includes(saves[0].device), JSON.stringify(net.events));
 
   // no guesses table yet: no errors, just no guesses
   const net2 = Object.assign({}, net, { guessStatus: 404, guessGets: 0, events: [], inbox: [], patches: [], retry: [] });
