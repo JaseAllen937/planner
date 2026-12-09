@@ -436,6 +436,23 @@
 </style>
 </head>
 <body>
+<script>
+// v131 (Dec 8): the site moved to kjsvault.it.com. The Hub's messages live in his account, so the old address only
+// needs to say where it is now.
+(function () {
+  if (['kjsvault.org', 'www.kjsvault.org'].indexOf(location.hostname) < 0) return;
+  addEventListener('DOMContentLoaded', function () {
+    var bar = document.createElement('div');
+    bar.id = 'moved-bar';
+    bar.setAttribute('style', 'position:sticky;top:0;z-index:60;display:flex;align-items:center;justify-content:space-between;gap:10px;' +
+      'padding:calc(10px + env(safe-area-inset-top,0px)) 14px 10px;background:rgba(180,83,42,0.12);font-size:13.5px;font-family:inherit');
+    bar.innerHTML = '<span>The Hub lives at <b>kjsvault.it.com</b> now.</span>' +
+      '<a id="moved-go" style="flex:none;padding:8px 14px;border-radius:10px;background:#b4532a;color:#fff;font-weight:600;text-decoration:none" href="https://kjsvault.it.com' +
+      location.pathname.replace(/[^/]*$/, '') + 'hub.html">Open it</a>';
+    document.body.prepend(bar);
+  });
+})();
+</script>
 <div class="hub">
   <header class="hub-head">
     <h1>Hub</h1>

@@ -25,8 +25,9 @@ if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY || !SUPABASE_URL || !SUPABASE_SERVIC
   process.exit(1);
 }
 
+// v131 (Dec 8): the site moved to kjsvault.it.com. The push services only need a contact (an https address or mailto).
 webpush.setVapidDetails(
-  'mailto:agendaai@kjsvault.org',
+  'https://kjsvault.it.com',
   VAPID_PUBLIC_KEY,
   VAPID_PRIVATE_KEY
 );

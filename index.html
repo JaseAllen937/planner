@@ -903,7 +903,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v130';
+const APP_VERSION = 'v131';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -7796,6 +7796,7 @@ function render() {
   lastRenderDate = todayDate();
   renderTopbar();
   renderBanner();
+  if (onOldAddress()) renderMovedBar();   // v131: on the old address, every render (so signing in turns the button on)
   renderPractisingCard();
   renderFocusCard();
   renderCodeCard();
@@ -13585,6 +13586,37 @@ function renderStaleSyncLine() {
 // pulls + merges (saveStateLocalOnly, render). Bypasses RETURN_PULL_MIN_MS: an
 // explicit request is never a returning-to-app pull. A pre-merge failure leaves
 // state and localStorage untouched.
+// v131 (Dec 8): Jase: "I changed the domain to kjsvault.it.com, send the command to start claude code and change the
+// code to allow it to link to that however that may be possible". Every link in the app is relative, so it works on
+// any address. The old address (a Home Screen icon or bookmark for kjsvault.org, while it still opens) says where
+// AgendaAI lives now. Its button syncs first, so nothing saved on this address is left behind (each address keeps
+// its own copy on the device; the new one gets everything from your account when you sign in), then opens it.
+const HOME_ORIGIN = 'https://kjsvault.it.com';
+const OLD_HOSTS = ['kjsvault.org', 'www.kjsvault.org'];
+function onOldAddress() { return OLD_HOSTS.includes(location.hostname); }
+function newAddressUrl() { return HOME_ORIGIN + location.pathname.replace(/[^/]*$/, '') + 'index.html'; }
+function renderMovedBar() {
+  let bar = document.getElementById('moved-bar');
+  if (!onOldAddress()) { if (bar) bar.remove(); return; }
+  if (!bar) { bar = document.createElement('div'); bar.id = 'moved-bar'; bar.className = 'moved-bar'; document.body.prepend(bar); }
+  const signedIn = !!getSession();
+  bar.innerHTML = `<span>AgendaAI lives at <b>kjsvault.it.com</b> now.${signedIn ? ' Sign in there with the same account and everything comes with you.'
+      : ' Sign in here first (Settings, Account), so what you saved on this address comes with you.'}</span>
+    <button type="button" id="moved-go"${signedIn ? '' : ' disabled'}>Open it</button>`;
+  const go = document.getElementById('moved-go');
+  if (go) go.addEventListener('click', goToNewAddress);
+}
+async function goToNewAddress() {
+  const btn = document.getElementById('moved-go');
+  if (btn) { btn.disabled = true; btn.textContent = 'Syncing\u2026'; }
+  await syncNow();
+  if (_pushFailed) {   // never leave unsynced changes behind
+    if (btn) { btn.disabled = false; btn.textContent = "Couldn't sync. Try again"; }
+    return;
+  }
+  location.href = newAddressUrl();
+}
+
 async function syncNow() {
   if (!getSession() || !supaConfigured()) return;
   const btn = document.getElementById('sync-now-btn');
