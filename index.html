@@ -903,7 +903,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v131';
+const APP_VERSION = 'v132';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -12329,10 +12329,26 @@ function rememberSynced(blob, version) {
 // Merge the cloud's copy into this device's, three-way, and remember the cloud copy as the new base. `gen` is
 // _syncGen from just before the pull: if anything synced since, this copy is older than what we know, so it's
 // dropped (returns false).
+// v132 (Dec 8): Jase: "what happened to humilitas? the virtue disappeared", after the site moved to a new address.
+// A copy that has never synced (a new phone, a new address) starts from the app's defaults stamped "now", and the
+// newer copy used to win: the defaults went over his own versions of the default virtues, tallies and focus types,
+// and over his day templates, and that went up to the account. Now a copy that has never synced is always the older
+// one: with nothing of his own on it, it takes the account as it is; with things he made before signing in, those
+// are added and everything the account already has stays the account's.
+function neverSynced() { return !loadSyncBase() && !localStorage.getItem(SYNCED_AT_KEY); }
 function mergeFromCloud(remote, gen) {
   if (gen !== undefined && gen !== _syncGen) return false;
   const b = loadSyncBase();
   const running = state.activeFocus && state.activeFocus.start;
+  if (!b && neverSynced()) {
+    const local = meaningfulLocalData() ? JSON.parse(JSON.stringify(state)) : null;
+    if (local) { local.meta = Object.assign({}, local.meta, { updated_at: new Date(0).toISOString() }); }
+    state = local ? mergeStates(local, remote.data || {}, null) : ensureShape(JSON.parse(JSON.stringify(remote.data || {})));
+    saveStateLocalOnly();
+    rememberSynced(remote.data || {}, remote.updated_at);
+    if (running && !(state.activeFocus && state.activeFocus.start === running)) focusEndedElsewhere(running);
+    return true;
+  }
   state = mergeStates(state, remote.data || {}, b && b.h);
   saveStateLocalOnly();
   rememberSynced(remote.data || {}, remote.updated_at);
