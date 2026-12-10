@@ -2063,6 +2063,14 @@ textarea { min-height: 80px; resize: vertical; line-height: 1.4; }
 .goals-ms-text { flex: 1; min-width: 0; font-size: 14px; line-height: 1.4; color: var(--text-primary); overflow-wrap: anywhere; padding-top: 3px; }
 .goals-ms-row.done .goals-ms-text { color: var(--text-secondary); }
 .goals-ms-date { font-size: 12px; color: var(--ok); font-weight: 600; white-space: nowrap; }
+/* v133: a goal that follows a doc, laid out like the doc */
+.goals-doc-line { font-size: 12px; line-height: 1.45; color: var(--text-secondary); margin: -4px 0 10px; }
+.goals-doc-line a { color: var(--accent, inherit); font-weight: 600; }
+.goals-tab-head { font-size: 15px; font-weight: 800; color: var(--text-primary); margin: 18px 0 4px; }
+.goals-tab-head:first-child { margin-top: 0; }
+.goals-section-head { font-size: 12px; font-weight: 700; color: var(--text-secondary); margin: 12px 0 2px; }
+.goals-ms-row.doc.done .goals-ms-text { text-decoration: line-through; }
+.goals-tab-head + .goals-ms-row, .goals-section-head + .goals-ms-row { border-top: none; }
 
 /* Habit picker sheet */
 .goals-sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }

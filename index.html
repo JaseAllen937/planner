@@ -903,7 +903,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v132';
+const APP_VERSION = 'v133';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -2865,7 +2865,7 @@ function openFocusDoneSheet(sessionId) {
     <h2>What did you get done?</h2>
     ${planText ? `<div class="space-hint focus-sheet-plan">Working on: ${escapeHtml(planText)}</div>` : ''}
     <div class="field">
-      <textarea id="focus-done-input" maxlength="1000" placeholder="A line is enough" aria-label="What did you get done?"></textarea>
+      <textarea id="focus-done-input" maxlength="${FOCUS_DONE_MAX}" placeholder="A line is enough" aria-label="What did you get done?"></textarea>
     </div>
     <div class="focus-sheet-actions">
       <button type="button" class="btn btn-primary" id="focus-done-save">Save</button>
@@ -2881,7 +2881,7 @@ function finishFocusDone(save) {
   const f = spaceForm;
   if (!f || f.mode !== 'focus-done') return;
   const ta = document.getElementById('focus-done-input');
-  const text = save && ta ? ta.value.trim().slice(0, 1000) : '';
+  const text = save && ta ? ta.value.trim().slice(0, FOCUS_DONE_MAX) : '';
   const sess = (state.focusSessions || []).find(s => s && s.id === f.sessionId);
   closeSpaceSheet();
   if (sess && text) { sess.done = text; saveState(); }
@@ -6393,6 +6393,26 @@ function goalsMonthDay(ymdStr) {
   return parseYmd(ymdStr).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
+// v133 (Dec 9): a goal that follows a doc (the goal bot's BSI goal). doc {title, url}; readAt: its last read;
+// outline [{tab, section, ids}]: the doc's headings, each with its tasks in the doc's order.
+function goalDoc(g) {
+  const d = g && g.doc;
+  if (!d || typeof d !== 'object' || typeof d.title !== 'string' || !d.title.trim()) return null;
+  return { title: d.title.trim(), url: typeof d.url === 'string' && /^https:\/\//.test(d.url) ? d.url : '' };
+}
+function goalOutline(g) {
+  return Array.isArray(g && g.outline) ? g.outline.filter(x => x && typeof x === 'object' && Array.isArray(x.ids)) : [];
+}
+function goalDocLine(g) {
+  const d = goalDoc(g);
+  if (!d) return '';
+  const name = d.url ? `<a href="${escapeHtml(d.url)}" target="_blank" rel="noopener">${escapeHtml(d.title)}</a>` : escapeHtml(d.title);
+  const at = g.readAt && !isNaN(Date.parse(g.readAt)) ? new Date(g.readAt) : null;
+  const when = at ? ` (last read ${at.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}, `
+    + `${at.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })})` : '';
+  return `<div class="goals-doc-line">Follows ${name}. The goal bot reads it every few hours${escapeHtml(when)}. Changes go in the doc.</div>`;
+}
+
 // ---- Today square: quiet, no counts of incomplete anything ----
 function renderGoalsCard() {
   const wrap = document.getElementById('goals-card-wrap');
@@ -6448,11 +6468,13 @@ function renderGoalsList(body) {
     const doneM = ms.filter(m => m.doneDate).length;
     const msLine = ms.length ? `${doneM} of ${ms.length} milestone${ms.length === 1 ? '' : 's'}` : 'No milestones yet';
     const linkLine = `${links} linked habit${links === 1 ? '' : 's'}`;
+    const doc = goalDoc(g);
+    const meta = doc ? `Follows ${doc.title} · ${ms.length - doneM} open` : linkLine + ' · ' + msLine;   // v133: what's open, no tally
     return `
       <div class="goals-row">
         <div class="goals-row-main" data-gact="open-goal" data-id="${escapeHtml(g.id)}">
           <div class="goals-row-name">${escapeHtml(g.name)}</div>
-          <div class="goals-row-meta">${escapeHtml(linkLine + ' · ' + msLine)}</div>
+          <div class="goals-row-meta">${escapeHtml(meta)}</div>
         </div>
         <span class="goals-row-actions">
           <button type="button" class="space-arrow" data-gact="rename-goal" data-id="${escapeHtml(g.id)}" aria-label="Rename goal">✎</button>
@@ -6496,25 +6518,39 @@ function renderGoalDetail(body, g) {
       }).join('')
     : `<div class="goals-empty">No linked habits yet.</div>`;
 
-  const ms = milestonesForGoal(g.id);
+  // v133: a goal that follows a doc shows the doc's headings with its tasks in the doc's order, checked ones struck
+  // through like the doc. Milestones he adds himself stay under Milestones.
+  const outline = goalOutline(g);
+  const inOutline = new Set(outline.flatMap(x => x.ids));
+  const ms = milestonesForGoal(g.id).filter(m => !inOutline.has(m.id));
   const openMs = ms.filter(m => !m.doneDate);   // unchecked first (add order)
   const doneMs = ms.filter(m => m.doneDate);    // completed below
-  const msRow = (m, done) => `
-    <div class="goals-ms-row${done ? ' done' : ''}">
+  const msRow = (m, done, fromDoc) => `
+    <div class="goals-ms-row${done ? ' done' : ''}${fromDoc ? ' doc' : ''}">
       <button type="button" class="goals-ms-check${done ? ' checked' : ''}" data-gact="toggle-ms" data-id="${escapeHtml(m.id)}" aria-label="Toggle milestone" aria-pressed="${done ? 'true' : 'false'}"><span class="goals-ms-dot">${done ? '&check;' : ''}</span></button>
-      <div class="goals-ms-text">${escapeHtml(m.text)}${done ? ` <span class="goals-ms-date">✓ ${escapeHtml(goalsMonthDay(m.doneDate))}</span>` : ''}</div>
+      <div class="goals-ms-text">${escapeHtml(m.text)}${done && !fromDoc ? ` <span class="goals-ms-date">✓ ${escapeHtml(goalsMonthDay(m.doneDate))}</span>` : ''}</div>
       <button type="button" class="space-arrow" data-gact="edit-ms" data-id="${escapeHtml(m.id)}" aria-label="Edit milestone">✎</button>
       <button type="button" class="space-arrow" data-gact="delete-ms" data-id="${escapeHtml(m.id)}" aria-label="Delete milestone">✕</button>
     </div>`;
   const msHtml = (openMs.map(m => msRow(m, false)).join('') + doneMs.map(m => msRow(m, true)).join(''))
     || `<div class="goals-empty">No milestones yet.</div>`;
+  let outlineHtml = '', tabNow = null;
+  for (const grp of outline) {
+    const tasks = grp.ids.map(findMilestone).filter(m => m && m.goalId === g.id);
+    if (!tasks.length) continue;
+    if (grp.tab !== tabNow) { outlineHtml += `<div class="goals-tab-head">${escapeHtml(grp.tab)}</div>`; tabNow = grp.tab; }
+    if (grp.section) outlineHtml += `<div class="goals-section-head">${escapeHtml(grp.section)}</div>`;
+    outlineHtml += tasks.map(m => msRow(m, !!m.doneDate, true)).join('');
+  }
 
   body.innerHTML = `
     <div class="vault-section">
       <div class="goals-detail-name">${escapeHtml(g.name)}</div>
+      ${goalDocLine(g)}
       <label class="goals-why-label" for="goals-why-input">Why</label>
       <textarea class="code-textarea goals-why" id="goals-why-input" placeholder="Why does this matter to you?">${escapeHtml(g.why || '')}</textarea>
     </div>
+    ${outlineHtml ? `<div class="vault-section goals-outline">${outlineHtml}</div>` : ''}
     <div class="vault-section">
       <div class="vault-section-head"><span class="vault-section-title">Linked habits</span><button type="button" class="vault-mini-btn" data-gact="open-picker" data-id="${escapeHtml(g.id)}">+ Link habit</button></div>
       ${linkedHtml}
@@ -12685,15 +12721,41 @@ const INBOX_V104_OPS = ['edit_item', 'delete_item', 'uncomplete_item', 'uncheck_
   // v123: logged time from the Hub
   'log_time', 'delete_time',
   // v128: his own time categories, added from the Hub on his yes (and taken back with Undo)
-  'add_time_cat', 'delete_time_cat'];
+  'add_time_cat', 'delete_time_cat',
+  // v133: goals from the PC (the goal bot follows the BSI doc; the Hub checks off a goal task he finished)
+  'add_goal', 'edit_goal', 'delete_goal', 'add_milestone', 'edit_milestone', 'check_milestone', 'uncheck_milestone',
+  'delete_milestone', 'restore_milestone', 'set_focus_done'];
 // v110: rows sent together share created_at, so a new person goes in before the
 // conversation logged with them, and removing a person waits for their
 // conversations to go first (Undo sends both at once).
-const INBOX_RANK = { add_person: 0, delete_person: 2 };
+const INBOX_RANK = { add_person: 0, delete_person: 2, add_goal: 0, delete_goal: 2 };   // v133: a goal before its tasks, its tasks before it goes
 const INBOX_NAME_MAX = 80, INBOX_ABOUT_MAX = 240, INBOX_RECAP_MAX = 2000, INBOX_NOTE_MAX = 400;
 const INBOX_REVIEW_KEYS = ['q1', 'q2', 'q3', 'q4', 'q5', 'social'];
 const INBOX_REVIEW_MAX = 4000;
 const INBOX_CONTACT_BACK_DAYS = 60;
+// v133: a goal's doc and outline, as the PC sends them. Null when invalid.
+const FOCUS_DONE_MAX = 1000;   // the "What did you get done?" box's maxlength
+const INBOX_GOAL_WHY_MAX = 2000, INBOX_GOAL_TASK_MAX = 500, INBOX_OUTLINE_MAX = 300, INBOX_HEAD_MAX = 200;
+function inboxGoalDoc(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const title = typeof v.title === 'string' ? v.title.trim() : '';
+  const url = typeof v.url === 'string' ? v.url.trim() : '';
+  if (!title || title.length > INBOX_NAME_MAX || !/^https:\/\/[^\s"'<>]+$/.test(url) || url.length > 500) return null;
+  return { title, url };
+}
+function inboxGoalOutline(v) {
+  if (!Array.isArray(v) || v.length > INBOX_OUTLINE_MAX) return null;
+  const out = [];
+  for (const g of v) {
+    if (!g || typeof g !== 'object' || Array.isArray(g) || !Array.isArray(g.ids)) return null;
+    const tab = typeof g.tab === 'string' ? g.tab.trim() : '';
+    const section = typeof g.section === 'string' ? g.section.trim() : '';
+    if (tab.length > INBOX_HEAD_MAX || section.length > INBOX_HEAD_MAX) return null;
+    if (g.ids.length > INBOX_OUTLINE_MAX || g.ids.some(id => typeof id !== 'string' || !id || id.length > 100)) return null;
+    out.push({ tab, section, ids: g.ids.slice() });
+  }
+  return out;
+}
 // Optional trimmed text up to max; undefined = not given; null = invalid.
 function inboxText(v, max) {
   if (v === undefined) return undefined;
@@ -13295,6 +13357,133 @@ function applyInboxRow(row) {
     if (!have || have.hidden) return done('already removed');
     have.hidden = true;
     have.updatedAt = nowIso();
+    return done(null, true);
+  }
+
+  // ---- v133 (Dec 9): goals from the PC ----
+  // Jase, Dec 9: "dont make it a to-do, make it in the goals section, and make it format in a similar way to how the
+  // doc has it". The goal bot keeps a goal that follows a doc: doc {title, url}, readAt (its last read) and outline
+  // [{tab, section, ids}] (the doc's headings, each with its tasks' ids in the doc's order). Tasks are plain
+  // milestones, so checking one off, editing or deleting it works as it always has.
+  if (row.op === 'add_goal') {
+    if (goalsList().some(g => g.id === row.op_id)) return done('already present');
+    if (tomb['goals:' + row.op_id]) return done('deleted in app');
+    const name = typeof p.name === 'string' ? p.name.trim() : '';
+    if (!name || name.length > INBOX_NAME_MAX) return reject('invalid name');
+    const why = inboxText(p.why, INBOX_GOAL_WHY_MAX);
+    if (why === null) return reject('invalid why');
+    const doc = p.doc === undefined ? undefined : inboxGoalDoc(p.doc);
+    if (doc === null) return reject('invalid doc');
+    const g = { id: row.op_id, name, why: why || '', habitIds: [], createdAt: createdAt.toISOString() };
+    if (doc) g.doc = doc;
+    goalsList().push(g);
+    return done(null, true);
+  }
+  if (row.op === 'edit_goal') {
+    const g = findGoal(p.goal_id);
+    if (!g || isTombstoned(tomb, 'goals', g)) return reject('goal not found');
+    const set = (p.set && typeof p.set === 'object' && !Array.isArray(p.set)) ? p.set : null;
+    if (!set || !Object.keys(set).length) return reject('nothing to change');
+    const next = {};
+    for (const k of Object.keys(set)) {
+      if (k === 'name') {
+        const name = typeof set.name === 'string' ? set.name.trim() : '';
+        if (!name || name.length > INBOX_NAME_MAX) return reject('invalid name');
+        next.name = name;
+      } else if (k === 'readAt') {
+        if (set.readAt !== null && !(typeof set.readAt === 'string' && !isNaN(Date.parse(set.readAt)))) return reject('invalid readAt');
+        next.readAt = set.readAt;
+      } else if (k === 'outline') {
+        const outline = inboxGoalOutline(set.outline);
+        if (!outline) return reject('invalid outline');
+        next.outline = outline;
+      } else if (k === 'doc') {
+        const doc = set.doc === null ? null : inboxGoalDoc(set.doc);
+        if (set.doc !== null && !doc) return reject('invalid doc');
+        next.doc = doc;
+      } else return reject('invalid field ' + k);
+    }
+    if (Object.keys(next).every(k => JSON.stringify(g[k] ?? null) === JSON.stringify(next[k]))) return done('already so');
+    Object.assign(g, next);
+    return done(null, true);
+  }
+  if (row.op === 'delete_goal') {
+    const g = findGoal(p.goal_id);
+    if (!g || isTombstoned(tomb, 'goals', g)) return done('already deleted');
+    const ms = milestonesForGoal(g.id);
+    tombstoneAll('goalMilestones', ms);
+    state.goalMilestones = goalMilestonesList().filter(m => m.goalId !== g.id);
+    tombstone('goals', g.id);
+    state.goals = goalsList().filter(x => x.id !== g.id);
+    if (goalsSelectedId === g.id) { goalsView = 'list'; goalsSelectedId = null; }
+    return done(null, true);
+  }
+  if (row.op === 'add_milestone') {
+    if (goalMilestonesList().some(m => m.id === row.op_id)) return done('already present');
+    if (tomb['goalMilestones:' + row.op_id]) return done('deleted in app');
+    const g = findGoal(p.goal_id);
+    if (!g || isTombstoned(tomb, 'goals', g)) return reject('goal not found');
+    const text = typeof p.text === 'string' ? p.text.trim() : '';
+    if (!text || text.length > INBOX_GOAL_TASK_MAX) return reject('invalid text');
+    const doneDate = p.done_date == null ? null : p.done_date;
+    if (doneDate !== null && !(typeof doneDate === 'string' && INBOX_YMD.test(doneDate))) return reject('invalid done_date');
+    goalMilestonesList().push({ id: row.op_id, goalId: g.id, text, doneDate, createdAt: createdAt.toISOString() });
+    return done(null, true);
+  }
+  if (row.op === 'edit_milestone') {
+    const m = findMilestone(p.milestone_id);
+    if (!m || isTombstoned(tomb, 'goalMilestones', m)) return reject('task not found');
+    const set = (p.set && typeof p.set === 'object' && !Array.isArray(p.set)) ? p.set : null;
+    if (!set || Object.keys(set).length !== 1 || !('text' in set)) return reject('only text can change');
+    const text = typeof set.text === 'string' ? set.text.trim() : '';
+    if (!text || text.length > INBOX_GOAL_TASK_MAX) return reject('invalid text');
+    if (m.text === text) return done('already so');
+    m.text = text;
+    return done(null, true);
+  }
+  if (row.op === 'check_milestone') {
+    const m = findMilestone(p.milestone_id);
+    if (!m || isTombstoned(tomb, 'goalMilestones', m)) return reject('task not found');
+    if (m.doneDate) return done('already checked');
+    if (!(typeof p.date === 'string' && INBOX_YMD.test(p.date))) return reject('invalid date');
+    if (p.date > todayDate()) return reject('date is in the future');
+    m.doneDate = p.date;
+    return done(null, true);
+  }
+  if (row.op === 'uncheck_milestone') {
+    const m = findMilestone(p.milestone_id);
+    if (!m || isTombstoned(tomb, 'goalMilestones', m)) return reject('task not found');
+    if (!m.doneDate) return done('already not done');
+    m.doneDate = null;
+    return done(null, true);
+  }
+  if (row.op === 'delete_milestone') {
+    const m = findMilestone(p.milestone_id);
+    if (!m || isTombstoned(tomb, 'goalMilestones', m)) return done('already deleted');
+    tombstone('goalMilestones', m.id);
+    state.goalMilestones = goalMilestonesList().filter(x => x.id !== m.id);
+    return done(null, true);
+  }
+  // Jase, Dec 9: "the goal task should automatically assign completed tasks with the proper stuff like how I explained
+  // to hub bot" and "normally it will line up to a focus session": the goal bot adds a finished goal task to the
+  // session's "What did you get done?" (his own words stay first; Undo puts the old text back).
+  if (row.op === 'set_focus_done') {
+    const sess = (state.focusSessions || []).find(s => s && s.id === p.session_id);
+    if (!sess || isTombstoned(tomb, 'focusSessions', sess)) return reject('session not found');
+    if (typeof p.done !== 'string' || p.done.trim().length > FOCUS_DONE_MAX) return reject('invalid done');
+    const text = p.done.trim();
+    if ((sess.done || '') === text) return done('already so');
+    if (text) sess.done = text; else delete sess.done;
+    return done(null, true);
+  }
+  if (row.op === 'restore_milestone') {
+    if (goalMilestonesList().some(m => m.id === row.op_id)) return done('already present');
+    if (tomb['goalMilestones:' + row.op_id]) return done('deleted in app');
+    const rec = inboxRestoredCopy(p.record, row.op_id);
+    if (!rec || typeof rec.text !== 'string' || !rec.text.trim()) return reject('invalid record');
+    const g = findGoal(rec.goalId);
+    if (!g || isTombstoned(tomb, 'goals', g)) return reject('goal not found');
+    goalMilestonesList().push(rec);
     return done(null, true);
   }
 
