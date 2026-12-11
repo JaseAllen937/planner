@@ -4340,3 +4340,31 @@ button.up-blk:hover { filter: brightness(.97); }
 .moved-bar button { flex: none; min-height: 36px; padding: 0 14px; border-radius: 10px; border: none; background: var(--accent);
   color: #fff; font-weight: 600; font-size: 13.5px; }
 .moved-bar button:disabled { opacity: .55; }
+
+/* v134: the week list */
+.week-card { background: var(--surface, #fff); border-radius: 16px; padding: 12px 14px; margin: 10px 0; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+.week-card-empty, .week-card-head { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; background: none; border: 0; padding: 0; text-align: left; font: inherit; color: inherit; cursor: pointer; }
+.week-card-empty { background: var(--surface, #fff); border-radius: 16px; padding: 12px 14px; margin: 10px 0; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+.week-card-title { font-size: 15px; font-weight: 800; }
+.week-card-sub { font-size: 12px; color: var(--text-secondary); }
+.week-card-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--text-secondary); margin: 10px 0 2px; }
+.week-row { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid var(--border, rgba(0,0,0,.06)); }
+.week-card-label + .week-row { border-top: none; }
+.week-row-mid { flex: 1; min-width: 0; }
+.week-row-text { font-size: 14px; line-height: 1.35; overflow-wrap: anywhere; }
+.week-row-sub { font-size: 12px; color: var(--text-secondary); margin-top: 1px; }
+.week-row.done .week-row-text { text-decoration: line-through; color: var(--text-secondary); }
+.week-tick { width: 24px; height: 24px; flex: none; border-radius: 7px; border: 2px solid var(--text-secondary); background: none; display: inline-flex; align-items: center; justify-content: center; padding: 0; color: #fff; font-size: 14px; cursor: pointer; }
+.week-tick.on { background: #7c5cff; border-color: #7c5cff; }
+.week-tick-auto { border-style: dashed; cursor: default; }
+.week-chip { flex: none; border: 1.5px solid var(--border, rgba(0,0,0,.15)); background: none; border-radius: 999px; padding: 3px 10px; font: inherit; font-size: 12px; font-weight: 600; color: var(--text-secondary); cursor: pointer; }
+.week-chip.on { background: #7c5cff; border-color: #7c5cff; color: #fff; }
+.week-x { flex: none; border: 0; background: none; font-size: 20px; line-height: 1; color: var(--text-secondary); cursor: pointer; padding: 0 4px; }
+.week-add { display: flex; gap: 8px; margin-top: 10px; }
+.week-add input { flex: 1; min-width: 0; font: inherit; font-size: 14px; padding: 8px 10px; border-radius: 10px; border: 1.5px solid var(--border, rgba(0,0,0,.15)); }
+.week-head { font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
+.week-empty { font-size: 13px; color: var(--text-secondary); padding: 6px 0; }
+.week-select { font: inherit; font-size: 14px; padding: 6px 8px; border-radius: 10px; margin-top: 4px; }
+.up-k-week { background: rgba(255, 252, 246, .75); color: color-mix(in srgb, var(--c) 78%, #000); border: 1.5px dashed var(--c); }
+.up-k-week.up-done { opacity: .6; }
+.space-tick.held { border-style: dashed; }

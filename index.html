@@ -41,6 +41,7 @@
     <div id="practising-card-wrap"></div>  <!-- current focus virtue + slip stepper -->
     <div id="three-day-wrap"></div>      <!-- "Next 3 days" — glance -->
     <div id="review-card-wrap"></div>    <!-- weekly review — reflect -->
+    <div id="week-card-wrap"></div>      <!-- v134: the week list -->
     <div id="spaces-hub-wrap"></div>     <!-- do -->
     <div id="focus-card-wrap"></div>     <!-- do -->
     <div class="today-squares today-squares-4" id="rooms-wrap">   <!-- consult (2x2) -->
@@ -540,6 +541,17 @@
   </div>
 </div>
 
+<!-- v134: the week list (reuses Vault overlay CSS) -->
+<div class="modal vault-overlay-mode" id="week-overlay" role="dialog" aria-modal="true" aria-label="This week">
+  <div class="vault-overlay-panel">
+    <div class="vault-header">
+      <h2 class="vault-title">This week</h2>
+      <button type="button" class="btn vault-close-btn" id="week-close-btn" aria-label="Close the week list">Done</button>
+    </div>
+    <div class="vault-body" id="week-body"></div>
+  </div>
+</div>
+
 <!-- Stats doorway: Habits — Space list -> expand -> per-habit heatmap (reuses Vault overlay CSS) -->
 <div class="modal vault-overlay-mode" id="habits-overlay" role="dialog" aria-modal="true" aria-label="Habits">
   <div class="vault-overlay-panel">
@@ -903,7 +915,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v133';
+const APP_VERSION = 'v134';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -936,6 +948,7 @@ const TODAY_SECTIONS = [
   { key: 'practising', label: 'Practising',    wrap: 'practising-card-wrap', render: () => renderPractisingCard() },
   { key: 'three-day',  label: 'Next 3 days',   wrap: 'three-day-wrap',       render: () => renderThreeDayTimeline() },
   { key: 'review',     label: 'Sunday review', wrap: 'review-card-wrap',     render: () => renderReviewCard() },
+  { key: 'week',       label: 'This week',     wrap: 'week-card-wrap',       render: () => renderWeekCard() },
   { key: 'spaces',     label: 'Spaces',        wrap: 'spaces-hub-wrap',      render: () => renderSpacesHub() },
   { key: 'focus',      label: 'Focus',         wrap: 'focus-card-wrap',      render: () => renderFocusCard() },
   { key: 'rooms',      label: 'Rooms',         wrap: 'rooms-wrap',           render: null },
@@ -1450,6 +1463,7 @@ function ensureShape(s) {
     s.meta.version = 14;
   }
   if (!Array.isArray(s.weeklyReviews)) s.weeklyReviews = [];
+  if (!Array.isArray(s.weekItems)) s.weekItems = [];   // v134: the week list
 
   // ---- v15: People (active relationship memory). Add-only; no seeding. People,
   // contacts (dated conversation events), and threads (open loops per person) are
@@ -1581,6 +1595,7 @@ function seedState() {
     goals: [],
     goalMilestones: [],
     weeklyReviews: [],
+    weekItems: [],           // v134: the week list
     people: [],
     contacts: [],
     threads: [],
@@ -6403,6 +6418,382 @@ function goalDoc(g) {
 function goalOutline(g) {
   return Array.isArray(g && g.outline) ? g.outline.filter(x => x && typeof x === 'object' && Array.isArray(x.ids)) : [];
 }
+// ---- v134 (Dec 10): the week list ----
+// Jase, Dec 10: "to-dos is simply events and etc like appointments games and other stuff like that where as the list
+// is individual things such as "List 5 bats" or "complete bsi weekly goals" or anything along those lines "10 hours of
+// study time" anything I decide." Made in the Sunday review, done by the next one, separate from to-dos. Three kinds,
+// read from his words: a plain check; hours ("10 hours of study time": counted from the time he logs and his focus
+// sessions, so what he tells the Hub counts too); a goal's week ("complete BSI weekly goals": done when that goal's
+// This week tasks are). A work item (his toggle) is what lets the Work habit count that day: "if I do not check off
+// something and check off work then it does not apply". The goal bot on his PC puts open items on his days (slots, shown
+// on the calendar) and moves what didn't happen.
+const WEEK_TEXT_MAX = 300, WEEK_SLOTS_MAX = 14, WEEK_SLOT_MIN = 15, WEEK_SLOT_MAX = 480, WEEK_COLOR = '#7c5cff';
+const WEEK_CAT_WORDS = {
+  school: /\b(study|studying|school|homework|class|classes|exam|test|quiz|calc|calculus|course|coursework)\b/i,
+  business: /\b(work|business|bsi|recoveriq|office|clients?)\b/i,
+  exercise: /\b(exercise|gym|workouts?|run|running|lift|lifting|basketball|training)\b/i,
+};
+function weekItemsList() { if (!Array.isArray(state.weekItems)) state.weekItems = []; return state.weekItems; }
+function findWeekItem(id) { return weekItemsList().find(i => i && i.id === id) || null; }
+// The list in use on a day: the newest one made on or before it (a review on Sunday night starts the next one).
+function activeWeekKey(ymd) {
+  const d = ymd || codeNightDate();
+  let best = null;
+  for (const it of weekItemsList()) if (it && it.week && it.week <= d && (!best || it.week > best)) best = it.week;
+  return best;
+}
+function weekItemsFor(key) {
+  return weekItemsList().filter(i => i && i.week === key).sort((a, b) => (a.order || 0) - (b.order || 0));
+}
+// Hours count from the Monday after the Sunday it was made (or from the day it was made, if not a Sunday).
+function weekWindowStart(key) { return upAt(parseYmd(key).getDay() === 0 ? addDays(key, 1) : key, '00:00'); }
+function weekEscRe(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+// What his words make an item: hours and what counts toward them, or a goal's week.
+function weekParse(text) {
+  const t = String(text || '');
+  const out = { target: null, unit: null, cat: null, goalId: null, goalTab: null };
+  for (const g of goalsList()) {
+    const name = String((g && g.name) || '').trim();
+    if (!name || !goalDoc(g) || isTombstoned((state.meta && state.meta.tombstones) || {}, 'goals', g)) continue;
+    if (new RegExp('\\b' + weekEscRe(name) + '\\b', 'i').test(t) && /\bweek(ly)?\b/i.test(t)) {
+      out.goalId = g.id; out.goalTab = 'this week';
+      return out;
+    }
+  }
+  const m = t.match(/(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/i);
+  const n = m ? Number(m[1]) : 0;
+  if (!(n > 0 && n <= 168)) return out;
+  out.target = n; out.unit = 'h';
+  for (const c of timeCatsAll()) {
+    if (c.id === 'other' || c.id === 'unknown' || !c.label) continue;
+    if (new RegExp('\\b' + weekEscRe(c.label) + '\\b', 'i').test(t)) { out.cat = c.id; return out; }
+  }
+  for (const [id, re] of Object.entries(WEEK_CAT_WORDS)) if (re.test(t)) { out.cat = id; return out; }
+  return out;
+}
+function weekNewItem(id, week, text, work, order) {
+  const p = weekParse(text);
+  return { id, week, text, work: !!work, target: p.target, unit: p.unit, cat: p.cat, goalId: p.goalId, goalTab: p.goalTab,
+           doneDate: null, slots: [], order, createdAt: nowIso() };
+}
+
+// A focus session counts toward hours when its type is that category (School toward school) or its words say so.
+function weekFocusCounts(typeId, cat) {
+  const label = String(focusTypeLabel(typeId) || '');
+  const c = timeCat(cat);
+  if (c && c.label && label.toLowerCase() === String(c.label).toLowerCase()) return true;
+  const re = WEEK_CAT_WORDS[cat];
+  return !!(re && label && re.test(label));
+}
+// Time toward an hours item between two moments: logged time in its category (or tagged with it) and matching focus
+// sessions, overlaps counted once.
+function weekHoursMs(it, startMs, endMs) {
+  if (!it || !it.cat || !(endMs > startMs)) return 0;
+  const spans = [];
+  for (const r of timeLogLive()) {
+    if (r.cat !== it.cat && !timeEntryTags(r).includes(it.cat)) continue;
+    spans.push([Date.parse(r.start), Date.parse(r.end)]);
+  }
+  for (const f of asArray(state.focusSessions)) {
+    if (!f || !f.start || !f.end || !weekFocusCounts(f.type, it.cat)) continue;
+    for (const [a, b] of upFocusPieces(f.start, f.end, f.pauses)) spans.push([a, b]);
+  }
+  const clipped = spans.map(([a, b]) => [Math.max(a, startMs), Math.min(b, endMs)]).filter(([a, b]) => b > a)
+    .sort((x, y) => x[0] - y[0]);
+  let total = 0, cs = null, ce = null;
+  for (const [a, b] of clipped) {
+    if (cs === null || a > ce) { if (cs !== null) total += ce - cs; cs = a; ce = b; }
+    else if (b > ce) ce = b;
+  }
+  if (cs !== null) total += ce - cs;
+  return total;
+}
+function weekGoalTasks(g, tab) {
+  const pre = String(tab || '').toLowerCase();
+  const ids = goalOutline(g).filter(x => String(x.tab || '').toLowerCase().startsWith(pre)).flatMap(x => x.ids);
+  return ids.map(findMilestone).filter(m => m && m.goalId === g.id);
+}
+// Where an item stands. Numbers only, no bars: his own target, his own count.
+function weekItemState(it, nowMs = Date.now()) {
+  if (it.goalId) {
+    const g = findGoal(it.goalId);
+    const tasks = g ? weekGoalTasks(g, it.goalTab) : [];
+    const n = tasks.filter(m => m.doneDate).length;
+    return { kind: 'goal', have: n, need: tasks.length, done: !!it.doneDate || (tasks.length > 0 && n === tasks.length),
+             label: g ? `${n} of ${tasks.length} of ${g.name}'s week` : 'Its goal is gone' };
+  }
+  if (it.unit === 'h' && it.target > 0) {
+    const have = Math.round(weekHoursMs(it, weekWindowStart(it.week), nowMs) / 360000) / 10;
+    return { kind: 'hours', have, need: it.target, done: !!it.doneDate || have >= it.target,
+             label: it.cat ? `${fmtNum(have)} of ${fmtNum(it.target)} h ${timeCat(it.cat).label}` : `${fmtNum(it.target)} h: pick what counts` };
+  }
+  return { kind: 'check', done: !!it.doneDate, label: '' };
+}
+
+// ---- the Work habit: it counts on a day only with a work item done that day ----
+function weekWorkDoneOn(date) {
+  const ds = upAt(date, '00:00'), de = upAt(addDays(date, 1), '00:00');
+  for (const it of weekItemsList()) {
+    if (!it || !it.work) continue;
+    if (it.doneDate === date) return true;
+    if (it.unit === 'h' && it.cat && weekHoursMs(it, ds, de) > 0) return true;
+    if (it.goalId) { const g = findGoal(it.goalId); if (g && weekGoalTasks(g, it.goalTab).some(m => m.doneDate === date)) return true; }
+  }
+  return false;
+}
+// The rule holds on a day whose list has work items. A week with none (or before his first list) leaves Work as it was.
+function weekWorkApplies(date) {
+  const key = activeWeekKey(date);
+  return !!key && weekItemsFor(key).some(i => i && i.work);
+}
+// Every check of a habit goes through here. A Work habit checked with no work item done that day is held, not
+// counted, until one is: "if I do not check off something and check off work then it does not apply".
+function setBlockCheck(b, date) {
+  if (!b.checks || typeof b.checks !== 'object') b.checks = {};
+  if (b.needsWeekWork && weekWorkApplies(date) && !weekWorkDoneOn(date)) {
+    if (!b.heldChecks || typeof b.heldChecks !== 'object') b.heldChecks = {};
+    b.heldChecks[date] = true;
+    return 'held';
+  }
+  b.checks[date] = true;
+  if (b.heldChecks) delete b.heldChecks[date];
+  return 'checked';
+}
+function clearBlockCheck(b, date) {
+  if (b.checks) delete b.checks[date];
+  if (b.heldChecks) delete b.heldChecks[date];
+}
+function blockCheckedOrHeld(b, date) { return !!((b.checks && b.checks[date]) || (b.heldChecks && b.heldChecks[date])); }
+// Work checks follow the day's work items, both ways. Returns true when anything moved.
+function weekSettleWork(date) {
+  const ok = !weekWorkApplies(date) || weekWorkDoneOn(date);
+  let moved = false;
+  for (const b of blocksData()) {
+    if (!b || !b.needsWeekWork) continue;
+    if (ok && b.heldChecks && b.heldChecks[date]) {
+      if (!b.checks || typeof b.checks !== 'object') b.checks = {};
+      b.checks[date] = true; delete b.heldChecks[date]; moved = true;
+    } else if (!ok && b.checks && b.checks[date]) {
+      if (!b.heldChecks || typeof b.heldChecks !== 'object') b.heldChecks = {};
+      b.heldChecks[date] = true; delete b.checks[date]; moved = true;
+    }
+  }
+  return moved;
+}
+function weekSettleRecent() {
+  const t = todayDate();
+  const a = weekSettleWork(addDays(t, -1)), b = weekSettleWork(t);
+  return a || b;
+}
+function weekWorkBlock() { return blocksData().find(b => b && b.needsWeekWork && b.type === 'checkbox') || null; }
+function setWeekWorkBlock(id) {
+  for (const b of blocksData()) {
+    if (!b) continue;
+    const on = b.id === id;
+    if (on) b.needsWeekWork = true;
+    else if (b.needsWeekWork) {
+      delete b.needsWeekWork;
+      if (b.heldChecks) delete b.heldChecks;   // held checks were never counted; they don't come back as checks
+    }
+  }
+  weekSettleRecent();
+}
+
+// ---- Today: the week card ----
+function weekSlotText(sl) { return `${fmt12(sl.time)}${sl.min ? ` · ${upLen(sl.min * 60000)}` : ''}`; }
+function renderWeekCard() {
+  const wrap = document.getElementById('week-card-wrap');
+  if (!wrap) return;
+  const key = activeWeekKey();
+  if (!key) {
+    wrap.innerHTML = `<button type="button" class="week-card week-card-empty" id="week-card-open" aria-label="Open the week list">
+      <span class="week-card-title">This week</span><span class="week-card-sub">Make the list in the Sunday review, or start one now.</span></button>`;
+    document.getElementById('week-card-open').addEventListener('click', openWeekView);
+    return;
+  }
+  const today = todayDate(), now = Date.now();
+  const items = weekItemsFor(key).map(it => ({ it, st: weekItemState(it, now) }));
+  const todays = items.filter(x => !x.st.done && asArray(x.it.slots).some(sl => sl && sl.date === today));
+  const rest = items.filter(x => !x.st.done && !todays.includes(x));
+  const done = items.filter(x => x.st.done);
+  const row = x => {
+    const sl = asArray(x.it.slots).filter(s => s && s.date === today).sort((a, b) => String(a.time).localeCompare(String(b.time)))[0];
+    const sub = [sl ? weekSlotText(sl) : '', x.st.label, x.it.work ? 'Work' : ''].filter(Boolean).join(' · ');
+    const tick = x.st.kind === 'check'
+      ? `<button type="button" class="week-tick${x.st.done ? ' on' : ''}" data-week-act="toggle" data-id="${escapeHtml(x.it.id)}" aria-pressed="${x.st.done}" aria-label="Check off ${escapeHtml(x.it.text)}"><span>${x.st.done ? '&check;' : ''}</span></button>`
+      : `<span class="week-tick week-tick-auto${x.st.done ? ' on' : ''}" aria-hidden="true"><span>${x.st.done ? '&check;' : ''}</span></span>`;
+    return `<div class="week-row${x.st.done ? ' done' : ''}">${tick}<div class="week-row-mid"><div class="week-row-text">${escapeHtml(x.it.text)}</div>${sub ? `<div class="week-row-sub">${escapeHtml(sub)}</div>` : ''}</div></div>`;
+  };
+  wrap.innerHTML = `
+    <div class="week-card">
+      <button type="button" class="week-card-head" id="week-card-open" aria-label="Open the week list">
+        <span class="week-card-title">This week</span><span class="week-card-sub">${escapeHtml(`${rest.length + todays.length} open`)}</span>
+      </button>
+      ${todays.length ? `<div class="week-card-label">Today</div>${todays.map(row).join('')}` : ''}
+      ${rest.length ? `<div class="week-card-label">${todays.length ? 'Rest of the week' : 'Open'}</div>${rest.map(row).join('')}` : ''}
+      ${done.length ? `<div class="week-card-label">Done</div>${done.map(row).join('')}` : ''}
+      ${items.length ? '' : '<div class="week-empty">Nothing on the list yet.</div>'}
+    </div>`;
+  document.getElementById('week-card-open').addEventListener('click', openWeekView);
+  wrap.querySelectorAll('[data-week-act="toggle"]').forEach(el => el.addEventListener('click', () => weekToggle(el.dataset.id)));
+}
+function weekToggle(id) {
+  const it = findWeekItem(id);
+  if (!it) return;
+  const day = it.doneDate || todayDate();
+  it.doneDate = it.doneDate ? null : todayDate();
+  weekSettleWork(day);
+  saveState();
+  render();
+}
+
+// ---- the week page ----
+const weekOverlay = document.getElementById('week-overlay');
+function openWeekView() { renderWeek(); weekOverlay.classList.add('open'); }
+function closeWeekView() { weekOverlay.classList.remove('open'); }
+function weekAdd(text, work, key) {
+  const t = String(text || '').trim().slice(0, WEEK_TEXT_MAX);
+  if (!t) return null;
+  const k = key || activeWeekKey() || codeNightDate();
+  const order = weekItemsFor(k).reduce((m, i) => Math.max(m, i.order || 0), 0) + 1;
+  const it = weekNewItem(uuid(), k, t, work, order);
+  weekItemsList().push(it);
+  return it;
+}
+function weekDelete(id) {
+  const it = findWeekItem(id);
+  if (!it) return;
+  tombstone('weekItems', it.id);
+  state.weekItems = weekItemsList().filter(x => x.id !== it.id);
+  if (it.work && it.doneDate) weekSettleWork(it.doneDate);
+}
+function renderWeek() {
+  const body = document.getElementById('week-body');
+  if (!body) return;
+  const ae = document.activeElement;
+  if (ae && ae.id === 'week-add-input' && ae.value) return;   // never rebuild under his typing
+  const key = activeWeekKey();
+  const now = Date.now();
+  const items = key ? weekItemsFor(key) : [];
+  const head = key
+    ? `Since ${parseYmd(key).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' })}`
+    : 'No list yet. Anything you add starts this week\'s.';
+  const rows = items.map(it => {
+    const st = weekItemState(it, now);
+    const slots = asArray(it.slots).filter(Boolean).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time))
+      .map(sl => `${parseYmd(sl.date).toLocaleDateString(undefined, { weekday: 'short' })} ${weekSlotText(sl)}`);
+    const sub = [st.label, slots.length ? 'On ' + slots.join(', ') : ''].filter(Boolean).join(' · ');
+    return `<div class="week-row${st.done ? ' done' : ''}">
+      <button type="button" class="week-tick${st.done ? ' on' : ''}" data-week-act="toggle" data-id="${escapeHtml(it.id)}" aria-pressed="${st.done}" aria-label="Check off ${escapeHtml(it.text)}"><span>${st.done ? '&check;' : ''}</span></button>
+      <div class="week-row-mid"><div class="week-row-text">${escapeHtml(it.text)}</div>${sub ? `<div class="week-row-sub">${escapeHtml(sub)}</div>` : ''}</div>
+      <button type="button" class="week-chip${it.work ? ' on' : ''}" data-week-act="work" data-id="${escapeHtml(it.id)}" aria-pressed="${!!it.work}">Work</button>
+      <button type="button" class="week-x" data-week-act="del" data-id="${escapeHtml(it.id)}" aria-label="Remove ${escapeHtml(it.text)}">×</button>
+    </div>`;
+  }).join('');
+  const habits = blocksData().filter(b => b && b.type === 'checkbox');
+  const wb = weekWorkBlock();
+  body.innerHTML = `
+    <div class="vault-section">
+      <div class="week-head">${escapeHtml(head)}</div>
+      ${rows || '<div class="week-empty">Nothing on the list yet.</div>'}
+      <div class="week-add">
+        <input type="text" id="week-add-input" maxlength="${WEEK_TEXT_MAX}" placeholder="Add: List 5 bats, 10 hours of study time, Complete BSI weekly goals">
+        <button type="button" class="btn btn-primary" id="week-add-btn">Add</button>
+      </div>
+      <div class="review-note">Hours count from the time you log and your focus sessions. A goal's week follows that goal. The goal bot puts open items on your days and moves what didn't happen.</div>
+    </div>
+    <div class="vault-section">
+      <label class="review-q" for="week-work-block">Work counts only with a work item</label>
+      <select id="week-work-block" class="week-select">
+        <option value="">No habit</option>
+        ${habits.map(b => `<option value="${escapeHtml(b.id)}"${wb && wb.id === b.id ? ' selected' : ''}>${escapeHtml(b.label || 'Habit')}</option>`).join('')}
+      </select>
+      <div class="review-note">Checking that habit off counts only on a day you also check off a work item from this list (or log time toward one). Until then it waits. A week with no work items leaves it as it was.</div>
+    </div>`;
+  const input = document.getElementById('week-add-input');
+  const add = () => { if (weekAdd(input.value, false)) { input.value = ''; saveState(); render(); renderWeek(); } };
+  document.getElementById('week-add-btn').addEventListener('click', add);
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
+  body.querySelectorAll('[data-week-act]').forEach(el => el.addEventListener('click', () => {
+    const id = el.dataset.id, act = el.dataset.weekAct;
+    if (act === 'toggle') { weekToggle(id); renderWeek(); return; }
+    const it = findWeekItem(id);
+    if (!it) return;
+    if (act === 'work') { it.work = !it.work; weekSettleRecent(); }
+    else if (act === 'del') weekDelete(id);
+    saveState(); render(); renderWeek();
+  }));
+  document.getElementById('week-work-block').addEventListener('change', e => {
+    setWeekWorkBlock(e.target.value || null);
+    saveState(); render(); renderWeek();
+  });
+}
+
+// ---- the Sunday review's last step: next week's list ----
+function weekReviewOpen(night) {
+  const cur = activeWeekKey(addDays(night, -1));
+  const carried = new Set(weekItemsFor(night).map(i => i.carriedFrom).filter(Boolean));
+  const now = Date.now();
+  return (cur && cur < night ? weekItemsFor(cur) : []).filter(it => !weekItemState(it, now).done && !carried.has(it.id) && it.droppedFor !== night);
+}
+function weekReviewHtml(night) {
+  const draft = reviewDraft.week || (reviewDraft.week = { carry: {}, add: [] });
+  const open = weekReviewOpen(night);
+  const saved = weekItemsFor(night);
+  const carryRows = open.map(it => {
+    const on = draft.carry[it.id] !== false;
+    return `<div class="week-row"><div class="week-row-mid"><div class="week-row-text">${escapeHtml(it.text)}</div></div>
+      <button type="button" class="week-chip${on ? ' on' : ''}" data-wr-act="carry" data-id="${escapeHtml(it.id)}" aria-pressed="${on}">${on ? 'Carry over' : 'Drop'}</button></div>`;
+  }).join('');
+  const savedRows = saved.map(it => `<div class="week-row"><div class="week-row-mid"><div class="week-row-text">${escapeHtml(it.text)}</div></div>${it.work ? '<span class="week-chip on">Work</span>' : ''}</div>`).join('');
+  const addRows = draft.add.map((d, i) => `<div class="week-row"><div class="week-row-mid"><div class="week-row-text">${escapeHtml(d.text)}</div></div>
+      <button type="button" class="week-chip${d.work ? ' on' : ''}" data-wr-act="work" data-i="${i}" aria-pressed="${!!d.work}">Work</button>
+      <button type="button" class="week-x" data-wr-act="del" data-i="${i}" aria-label="Remove">×</button></div>`).join('');
+  return `
+    <div class="vault-section" id="review-week">
+      <div class="review-q">Next week's list</div>
+      ${carryRows ? `<div class="week-card-label">Still open from this week</div>${carryRows}` : ''}
+      ${savedRows || addRows ? `<div class="week-card-label">Next week</div>${savedRows}${addRows}` : ''}
+      <div class="week-add">
+        <input type="text" id="review-week-input" maxlength="${WEEK_TEXT_MAX}" placeholder="List 5 bats, 10 hours of study time, Complete BSI weekly goals">
+        <button type="button" class="btn" id="review-week-add">Add</button>
+      </div>
+      <div class="review-note">Saved with the review. Hours count from the time you log; a goal's week follows that goal. Mark the work items: the Work habit counts only on a day you check one off.</div>
+    </div>`;
+}
+function weekReviewWire(night) {
+  const sec = document.getElementById('review-week');
+  if (!sec) return;
+  const draft = reviewDraft.week;
+  const redraw = () => { const ae = document.activeElement; sec.outerHTML = weekReviewHtml(night); weekReviewWire(night); if (ae && ae.id === 'review-week-input') document.getElementById('review-week-input').focus(); };
+  const input = document.getElementById('review-week-input');
+  const add = () => { const t = input.value.trim().slice(0, WEEK_TEXT_MAX); if (!t) return; draft.add.push({ text: t, work: false }); input.value = ''; redraw(); };
+  document.getElementById('review-week-add').addEventListener('click', add);
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
+  sec.querySelectorAll('[data-wr-act]').forEach(el => el.addEventListener('click', () => {
+    const act = el.dataset.wrAct;
+    if (act === 'carry') draft.carry[el.dataset.id] = draft.carry[el.dataset.id] === false;
+    else if (act === 'work') draft.add[Number(el.dataset.i)].work = !draft.add[Number(el.dataset.i)].work;
+    else if (act === 'del') draft.add.splice(Number(el.dataset.i), 1);
+    redraw();
+  }));
+}
+// On Save: what he carried over and what he added become next week's list. Returns how many it made.
+function weekReviewSave(night) {
+  const draft = reviewDraft.week;
+  if (!draft) return 0;
+  let n = 0;
+  for (const it of weekReviewOpen(night)) {
+    if (draft.carry[it.id] === false) { it.droppedFor = night; continue; }   // asked once a review, not again
+    const c = weekAdd(it.text, it.work, night);
+    if (c) { c.carriedFrom = it.id; n++; }
+  }
+  for (const d of draft.add) if (weekAdd(d.text, d.work, night)) n++;
+  reviewDraft.week = { carry: {}, add: [] };
+  return n;
+}
+
 function goalDocLine(g) {
   const d = goalDoc(g);
   if (!d) return '';
@@ -7442,14 +7833,15 @@ const reviewOverlay = document.getElementById('review-overlay');
 // Draft is the source of truth while the page is open, so a background render()
 // (pull-on-return, day rollover) rebuilds from it and never loses an unsaved
 // answer. Seeded from the night's record on open; written to it on Save.
-let reviewDraft = { q1: '', q2: '', q3: '', q4: '', q5: '', social: '' };
+let reviewDraft = { q1: '', q2: '', q3: '', q4: '', q5: '', social: '', week: { carry: {}, add: [] } };
 
 function openReviewView() {
   const r = reviewForNight();
   reviewDraft = {
     q1: r ? (r.q1 || '') : '', q2: r ? (r.q2 || '') : '', q3: r ? (r.q3 || '') : '',
     q4: r ? (r.q4 || '') : '', q5: r ? (r.q5 || '') : '',
-    social: r ? (r.social || '') : ''
+    social: r ? (r.social || '') : '',
+    week: { carry: {}, add: [] }   // v134: next week's list, saved with the review
   };
   renderReview();
   reviewOverlay.classList.add('open');
@@ -7461,7 +7853,7 @@ function renderReview() {
   if (!body) return;
   // Draft-guard (v49 lesson): never rebuild while a review textarea is focused.
   const ae = document.activeElement;
-  if (ae && /^review-(q[1-5]|social)$/.test(ae.id || '')) return;
+  if (ae && /^review-(q[1-5]|social|week-input)$/.test(ae.id || '')) return;
 
   const night = codeNightDate();
   const dateLabel = parseYmd(night).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
@@ -7593,8 +7985,10 @@ function renderReview() {
       ${socialBlock}
       ${ta('social')}
     </div>
+    ${weekReviewHtml(night)}
 
     <button type="button" class="btn btn-primary review-save" id="review-save-btn">Save review</button>`;
+  weekReviewWire(night);
 
   // Wire textareas -> draft (no render on keystroke; draft survives background
   // renders). Autogrow reuses the visibility-safe Why-field pattern: size on
@@ -7623,7 +8017,9 @@ function saveReview() {
   // migration; adding `social` is not).
   const { q1, q2, q3, q4, q5, social } = reviewDraft;
   const any = [q1, q2, q3, q4, q5, social].some(s => (s || '').trim());
-  if (!any) { toast('Nothing to save yet'); return; }
+  const weekN = weekReviewSave(d);   // v134: next week's list
+  if (!any && !weekN) { toast('Nothing to save yet'); return; }
+  if (!any) { saveState(); closeReviewView(); render(); toast(`Next week's list saved (${weekN})`); return; }
   const list = weeklyReviewsList();
   const existing = list.find(r => r.date === d);
   if (existing) {
@@ -7830,6 +8226,8 @@ let lastRenderDate = null;
 
 function render() {
   lastRenderDate = todayDate();
+  // v134: a Work habit's check follows the day's work items (time logged toward a work item counts too)
+  if (weekSettleRecent()) saveState();
   renderTopbar();
   renderBanner();
   if (onOldAddress()) renderMovedBar();   // v131: on the old address, every render (so signing in turns the button on)
@@ -7841,12 +8239,14 @@ function render() {
   renderGoalsCard();
   renderPeopleCard();
   renderReviewCard();
+  renderWeekCard();       // v134: the week list
   if (vaultOverlay && vaultOverlay.classList.contains('open')) renderVault();
   if (franklinOverlay && franklinOverlay.classList.contains('open')) renderFranklin();
   if (codeOverlay && codeOverlay.classList.contains('open')) renderCode();
   if (goalsOverlay && goalsOverlay.classList.contains('open')) renderGoals();
   if (peopleOverlay && peopleOverlay.classList.contains('open')) renderPeople();
   if (reviewOverlay && reviewOverlay.classList.contains('open')) renderReview();
+  if (weekOverlay && weekOverlay.classList.contains('open')) renderWeek();
   renderThreeDayTimeline();
   renderSpacesHub();
   if (spaceOverlay && spaceOverlay.classList.contains('open')) renderSpaceView();
@@ -9186,6 +9586,18 @@ function upSegments(date, nowMs = Date.now(), range = null) {
     add(Date.parse(r.start), Date.parse(r.end), { kind: 'entry', label, hoursLabel: c.label, color: c.color, covers: true, id: r.id,
       sub: r.note || (r.by && r.by !== 'jase' ? 'From the Hub' : '') });
   }
+  // v134: where the goal bot put week list items (planned, not tracked: they never cover the time)
+  for (const it of weekItemsList()) {
+    if (!it || !Array.isArray(it.slots) || !it.slots.length) continue;
+    let st = null;
+    for (const sl of it.slots) {
+      if (!sl || (sl.date !== date && sl.date !== addDays(date, 1)) || !INBOX_HHMM.test(String(sl.time || ''))) continue;
+      st = st || weekItemState(it, nowMs);
+      const s0 = upAt(sl.date, sl.time);
+      add(s0, s0 + (Number(sl.min) || 60) * 60000, { kind: 'week', label: it.text || '', sub: st.done ? 'Done' : (st.label || 'From your week list'),
+        color: WEEK_COLOR, covers: false, id: it.id, done: st.done });
+    }
+  }
   for (const it of state.items) {
     if (!it || !it.date || (it.date !== date && it.date !== addDays(date, 1))) continue;
     if (!it.trackCompletion && it.time) {
@@ -9323,13 +9735,13 @@ function upBlockHtml(b, hourPx, date) {
     return `<button type="button" class="up-blk up-gap" style="${pos}" data-up-act="gap" data-date="${date}" data-start="${b.start}" data-end="${b.end}">
       <span class="up-blk-t">${short ? 'Fill in' : 'What were you doing?'}</span>${short ? '' : `<span class="up-blk-s">${escapeHtml(upRange(b.start, b.end))} · ${upLen(b.end - b.start)}</span>`}</button>`;
   }
-  const act = b.kind === 'entry' ? 'entry' : (b.kind === 'event' || b.kind === 'plan') ? 'item' : '';
+  const act = b.kind === 'entry' ? 'entry' : (b.kind === 'event' || b.kind === 'plan') ? 'item' : b.kind === 'week' ? 'week' : '';
   const cls = ['up-blk', 'up-k-' + b.kind];
   if (b.done) cls.push('up-done');
   if (b.didnt) cls.push('up-didnt');
   if (b.kind === 'event' && b.prio !== 'normal') cls.push('up-prio-' + b.prio);
   const style = b.kind === 'event' ? pos
-    : b.kind === 'plan' ? `${pos};--c:${b.color}`
+    : (b.kind === 'plan' || b.kind === 'week') ? `${pos};--c:${b.color}`
     : `${pos};--c:${b.color};color:${upInk(b.color)}`;
   const tag = act ? 'button' : 'div';
   const attrs = act ? ` type="button" data-up-act="${act}" data-id="${escapeHtml(String(b.id || ''))}"` : '';
@@ -9440,6 +9852,7 @@ function upCalendarClick(e) {
   else if (act === 'prev' || act === 'next') { upDate = addDays(upDate || upNightDay(), act === 'prev' ? -step : step); upScrolledFor = null; renderUpcoming(); }
   else if (act === 'day') { upDate = el.dataset.date === upNightDay() ? null : el.dataset.date; upView = 'day'; upScrolledFor = null; try { localStorage.setItem(UP_VIEW_KEY, 'day'); } catch {} renderUpcoming(); }
   else if (act === 'item') openActionSheet('item', el.dataset.id);
+  else if (act === 'week') openWeekView();
   else if (act === 'entry') openGapSheet({ mode: 'edit', entryId: el.dataset.id });
   else if (act === 'gap') openGapSheet({ mode: 'gap', gap: { date: el.dataset.date, start: Number(el.dataset.start), end: Number(el.dataset.end) } });
 }
@@ -10909,6 +11322,7 @@ function fmtNum(n) {
 function renderCheckboxRow(b, index, total) {
   const due = isDueToday(b);
   const checked = !!(b.checks && b.checks[todayDate()]);
+  const held = !checked && !!(b.heldChecks && b.heldChecks[todayDate()]);   // v134
   const recLabel = recurrenceLabel(b.recurrence);
   // Snapchat-style streak badge — only once it's meaningful (>=3), recomputed
   // each render. Lives on the recurrence (sub) line so the name line is free to wrap.
@@ -10917,14 +11331,14 @@ function renderCheckboxRow(b, index, total) {
     ? ` · <span class="space-streak" title="${streak}-day streak" aria-label="${streak} day streak">🔥<span class="space-streak-num">${streak}</span></span>`
     : '';
   return `
-    <div class="space-block${checked ? ' checked' : ''}${due ? '' : ' not-due'}">
-      <button type="button" class="space-tick${checked ? ' on' : ''}" data-act="toggle-block" data-block="${b.id}"
-              aria-pressed="${checked ? 'true' : 'false'}" aria-label="Toggle ${escapeHtml(b.label)}">
-        <span class="space-tick-mark" aria-hidden="true">${checked ? '&check;' : ''}</span>
+    <div class="space-block${checked ? ' checked' : ''}${held ? ' held' : ''}${due ? '' : ' not-due'}">
+      <button type="button" class="space-tick${checked ? ' on' : ''}${held ? ' held' : ''}" data-act="toggle-block" data-block="${b.id}"
+              aria-pressed="${checked || held ? 'true' : 'false'}" aria-label="Toggle ${escapeHtml(b.label)}">
+        <span class="space-tick-mark" aria-hidden="true">${checked ? '&check;' : held ? '&hellip;' : ''}</span>
       </button>
       <div class="space-block-mid">
         <div class="space-block-label">${escapeHtml(b.label)}</div>
-        <div class="space-block-sub">${escapeHtml(recLabel)}${due ? '' : ' · not due today'}${streakBadge}</div>
+        <div class="space-block-sub">${escapeHtml(recLabel)}${due ? '' : ' · not due today'}${held ? ' · counts once a work item is checked off today' : ''}${streakBadge}</div>
       </div>
       ${blockActionsHtml(b, index, total)}
     </div>`;
@@ -11018,12 +11432,14 @@ function toggleBlockToday(blockId) {
   if (!b) return;
   if (!b.checks || typeof b.checks !== 'object') b.checks = {};
   const key = todayDate();
-  const wasChecked = !!b.checks[key];
-  if (b.checks[key]) delete b.checks[key];
-  else b.checks[key] = true;
+  const wasChecked = blockCheckedOrHeld(b, key);
+  let held = false;
+  if (wasChecked) clearBlockCheck(b, key);
+  else held = setBlockCheck(b, key) === 'held';   // v134: a Work habit waits for a work item
   saveState();
   logQueued(wasChecked ? 'block_uncheck' : 'block_check', { ref: b.id, for_date: key });
   render();
+  if (held) toast('Counts once you check off a work item from your week list today');
 }
 
 function moveBlock(blockId, delta) {
@@ -11563,9 +11979,9 @@ function onPastDayClick(e) {
   const date = row.dataset.pastDate;
   if (!b || !date) return;
   if (!b.checks || typeof b.checks !== 'object') b.checks = {};
-  const wasChecked = !!b.checks[date];
-  if (b.checks[date]) delete b.checks[date];
-  else b.checks[date] = true;
+  const wasChecked = blockCheckedOrHeld(b, date);
+  if (wasChecked) clearBlockCheck(b, date);
+  else setBlockCheck(b, date);   // v134: a Work habit waits for a work item that day
   saveState();
   logQueued(wasChecked ? 'block_uncheck' : 'block_check', { ref: b.id, for_date: date });
   render();
@@ -11844,6 +12260,8 @@ const MERGE_COLLECTIONS = [
   { key: 'goals',          get: s => s.goals,          set: (s, v) => { s.goals = v; } },
   { key: 'goalMilestones', get: s => s.goalMilestones, set: (s, v) => { s.goalMilestones = v; } },
   { key: 'weeklyReviews',  get: s => s.weeklyReviews,  set: (s, v) => { s.weeklyReviews = v; } },
+  // v134: the week list (union by id + tombstones, like goals)
+  { key: 'weekItems',      get: s => s.weekItems,      set: (s, v) => { s.weekItems = v; } },
   { key: 'people',   get: s => s.people,   set: (s, v) => { s.people = v; } },
   { key: 'contacts', get: s => s.contacts, set: (s, v) => { s.contacts = v; } },
   { key: 'threads',  get: s => s.threads,  set: (s, v) => { s.threads = v; } },
@@ -12724,11 +13142,13 @@ const INBOX_V104_OPS = ['edit_item', 'delete_item', 'uncomplete_item', 'uncheck_
   'add_time_cat', 'delete_time_cat',
   // v133: goals from the PC (the goal bot follows the BSI doc; the Hub checks off a goal task he finished)
   'add_goal', 'edit_goal', 'delete_goal', 'add_milestone', 'edit_milestone', 'check_milestone', 'uncheck_milestone',
-  'delete_milestone', 'restore_milestone', 'set_focus_done'];
+  'delete_milestone', 'restore_milestone', 'set_focus_done',
+  // v134: the week list from the PC
+  'add_week_item', 'delete_week_item', 'edit_week_item', 'check_week_item', 'uncheck_week_item', 'place_week_item'];
 // v110: rows sent together share created_at, so a new person goes in before the
 // conversation logged with them, and removing a person waits for their
 // conversations to go first (Undo sends both at once).
-const INBOX_RANK = { add_person: 0, delete_person: 2, add_goal: 0, delete_goal: 2 };   // v133: a goal before its tasks, its tasks before it goes
+const INBOX_RANK = { add_person: 0, delete_person: 2, add_goal: 0, delete_goal: 2, add_week_item: 0, delete_week_item: 2 };   // v133: a goal before its tasks, its tasks before it goes
 const INBOX_NAME_MAX = 80, INBOX_ABOUT_MAX = 240, INBOX_RECAP_MAX = 2000, INBOX_NOTE_MAX = 400;
 const INBOX_REVIEW_KEYS = ['q1', 'q2', 'q3', 'q4', 'q5', 'social'];
 const INBOX_REVIEW_MAX = 4000;
@@ -12884,10 +13304,10 @@ function applyInboxRow(row) {
     const floorYmd = blockFloorYmd(b);
     if (floorYmd && date < floorYmd) return reject('before tracking start');
     if (b.checks && typeof b.checks === 'object' && b.checks[date]) return done('already checked');
+    if (b.heldChecks && b.heldChecks[date]) return done('already held for a work item');
     if (!isDueToday(b, date)) return reject('not due on ' + date);
-    if (!b.checks || typeof b.checks !== 'object') b.checks = {};
-    b.checks[date] = true;
-    return done(null, true);
+    // v134: a Work habit checked by a bot waits for a work item that day, the same as when he checks it
+    return setBlockCheck(b, date) === 'held' ? done('held until a work item is checked off', true) : done(null, true);
   }
 
   if (row.op === 'complete_item') {
@@ -12970,8 +13390,8 @@ function applyInboxRow(row) {
     if (!b || b.type !== 'checkbox' || isTombstoned(tomb, 'blocks', b)) return reject('block not found');
     const err = inboxWindowError(p.date);
     if (err) return reject(err);
-    if (!(b.checks && typeof b.checks === 'object' && b.checks[p.date])) return done('already unchecked');
-    delete b.checks[p.date];
+    if (!blockCheckedOrHeld(b, p.date)) return done('already unchecked');
+    clearBlockCheck(b, p.date);
     return done(null, true);
   }
 
@@ -13357,6 +13777,83 @@ function applyInboxRow(row) {
     if (!have || have.hidden) return done('already removed');
     have.hidden = true;
     have.updatedAt = nowIso();
+    return done(null, true);
+  }
+
+  // ---- v134 (Dec 10): the week list from the PC (the goal bot, the tracking bot, the Hub) ----
+  if (row.op === 'add_week_item') {
+    if (weekItemsList().some(i => i && i.id === row.op_id)) return done('already present');
+    if (tomb['weekItems:' + row.op_id]) return done('deleted in app');
+    const text = typeof p.text === 'string' ? p.text.trim() : '';
+    if (!text || text.length > WEEK_TEXT_MAX) return reject('invalid text');
+    if (p.week != null && !(typeof p.week === 'string' && INBOX_YMD.test(p.week))) return reject('invalid week');
+    const key = p.week || activeWeekKey() || todayDate();
+    const order = weekItemsFor(key).reduce((m, i) => Math.max(m, i.order || 0), 0) + 1;
+    weekItemsList().push(weekNewItem(row.op_id, key, text, p.work === true, order));
+    return done(null, true);
+  }
+  if (row.op === 'delete_week_item') {
+    const it = findWeekItem(p.item_id);
+    if (!it || isTombstoned(tomb, 'weekItems', it)) return done('already deleted');
+    weekDelete(it.id);
+    return done(null, true);
+  }
+  if (row.op === 'edit_week_item') {
+    const it = findWeekItem(p.item_id);
+    if (!it || isTombstoned(tomb, 'weekItems', it)) return reject('item not found');
+    const set = (p.set && typeof p.set === 'object' && !Array.isArray(p.set)) ? p.set : null;
+    if (!set || !Object.keys(set).length) return reject('nothing to change');
+    const next = {};
+    for (const k of Object.keys(set)) {
+      if (k === 'text') {
+        const t = typeof set.text === 'string' ? set.text.trim() : '';
+        if (!t || t.length > WEEK_TEXT_MAX) return reject('invalid text');
+        Object.assign(next, { text: t }, (({ target, unit, cat, goalId, goalTab }) => ({ target, unit, cat, goalId, goalTab }))(weekParse(t)));
+      } else if (k === 'work') {
+        if (typeof set.work !== 'boolean') return reject('invalid work');
+        next.work = set.work;
+      } else if (k === 'cat') {
+        if (set.cat !== null && !timeCatIds().includes(set.cat)) return reject('unknown category');
+        next.cat = set.cat;
+      } else return reject('invalid field ' + k);
+    }
+    if (Object.keys(next).every(k => JSON.stringify(it[k] ?? null) === JSON.stringify(next[k] ?? null))) return done('already so');
+    Object.assign(it, next);
+    weekSettleRecent();
+    return done(null, true);
+  }
+  if (row.op === 'check_week_item') {
+    const it = findWeekItem(p.item_id);
+    if (!it || isTombstoned(tomb, 'weekItems', it)) return reject('item not found');
+    if (it.doneDate) return done('already checked');
+    if (!(typeof p.date === 'string' && INBOX_YMD.test(p.date))) return reject('invalid date');
+    if (p.date > todayDate()) return reject('date is in the future');
+    it.doneDate = p.date;
+    weekSettleWork(p.date);
+    return done(null, true);
+  }
+  if (row.op === 'uncheck_week_item') {
+    const it = findWeekItem(p.item_id);
+    if (!it || isTombstoned(tomb, 'weekItems', it)) return reject('item not found');
+    if (!it.doneDate) return done('already not done');
+    const was = it.doneDate;
+    it.doneDate = null;
+    weekSettleWork(was);
+    return done(null, true);
+  }
+  if (row.op === 'place_week_item') {
+    const it = findWeekItem(p.item_id);
+    if (!it || isTombstoned(tomb, 'weekItems', it)) return reject('item not found');
+    if (!Array.isArray(p.slots) || p.slots.length > WEEK_SLOTS_MAX) return reject('invalid slots');
+    const slots = [];
+    for (const sl of p.slots) {
+      if (!sl || typeof sl !== 'object' || !(typeof sl.date === 'string' && INBOX_YMD.test(sl.date))
+          || !(typeof sl.time === 'string' && INBOX_HHMM.test(sl.time))
+          || !(Number.isInteger(sl.min) && sl.min >= WEEK_SLOT_MIN && sl.min <= WEEK_SLOT_MAX)) return reject('invalid slot');
+      slots.push({ date: sl.date, time: sl.time, min: sl.min });
+    }
+    if (JSON.stringify(asArray(it.slots)) === JSON.stringify(slots)) return done('already so');
+    it.slots = slots;
     return done(null, true);
   }
 
@@ -14274,6 +14771,7 @@ codeSheet.addEventListener('click', e => { if (e.target === codeSheet) closeCode
 
 // ---- Weekly review wiring ----
 document.getElementById('review-close-btn').addEventListener('click', closeReviewView);
+document.getElementById('week-close-btn').addEventListener('click', closeWeekView);   // v134
 
 // ---- People wiring ----
 document.getElementById('people-close-btn').addEventListener('click', closePeople);
