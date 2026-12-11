@@ -502,35 +502,62 @@ textarea { min-height: 80px; resize: vertical; line-height: 1.4; }
   margin: 0 16px;
   max-height: 88vh;
 }
-/* v114: "I GET to" after the morning log: big, centered, one tap to dismiss */
+/* v114: "I GET to" after the morning log: big, centered, one tap to dismiss.
+   v136 (Dec 11, Jase: "to me this is not visually appealing in the slightest"): a date over the headline, Today and
+   Yesterday as soft panels, a bar and key for the hours, his words as quotes, one flag, the note as a reminder strip. */
 .iget-modal { align-items: center; z-index: 120; background: rgba(36, 24, 14, 0.55); }
 .iget-panel {
-  width: calc(100% - 32px); max-width: 520px; box-sizing: border-box; padding: 40px 24px 24px;
-  background: var(--card); border-radius: var(--radius-xl); box-shadow: var(--shadow-lg); text-align: center;
+  width: calc(100% - 32px); max-width: 480px; max-height: calc(100dvh - 32px); overflow-y: auto; box-sizing: border-box;
+  padding: 28px 20px 20px; background: var(--card); border-radius: var(--radius-xl); box-shadow: var(--shadow-lg);
 }
-.iget-title { margin: 0; font-size: clamp(48px, 15vw, 76px); line-height: 1.02; font-weight: 800; letter-spacing: -0.02em; }
+.iget-date { text-align: center; font-size: 12px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--text-tertiary); }
+.iget-title { margin: 6px 0 0; text-align: center; font-size: clamp(44px, 12vw, 60px); line-height: 1; font-weight: 800; letter-spacing: -0.03em; }
 .iget-title span { color: var(--accent); }
-.iget-sub { margin: 10px 0 0; font-size: 18px; color: var(--text-secondary); }
-.iget-list { margin: 24px 0 0; text-align: left; }
+.iget-sub { margin: 10px auto 0; max-width: 34ch; text-align: center; font-size: 17px; line-height: 1.4; color: var(--text-secondary); text-wrap: balance; }
+.iget-list { margin: 22px 0 0; display: flex; flex-direction: column; gap: 10px; text-align: left; }
 .iget-list:empty { display: none; }
 .iget-list-head { font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
 .iget-list ul { margin: 0; padding-left: 20px; font-size: 17px; line-height: 1.5; }
 .iget-list li { overflow-wrap: anywhere; }
 .iget-more { font-size: 13px; color: var(--muted); margin-top: 4px; }
-.iget-go { width: 100%; min-height: 52px; margin-top: 28px; font-size: 17px; }
-.iget-note { margin: 18px 0 0; padding: 10px 12px; border-radius: 12px; background: var(--accent-soft); color: var(--accent-ink); font-size: 15px; text-align: left; overflow-wrap: anywhere; }
+.iget-sec { padding: 14px 16px; border-radius: 16px; background: var(--surface-inset, #f3ebdf); }
+.iget-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 10px;
+  font-size: 12px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--text-tertiary); }
+.iget-head span { font-size: 12px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--text-tertiary); }
+.iget-rows { display: flex; flex-direction: column; }
+.iget-row { display: grid; grid-template-columns: 70px 1fr; gap: 10px; align-items: baseline; padding: 8px 0; border-top: 1px solid rgba(60, 40, 20, .08); }
+.iget-row:first-child { border-top: 0; padding-top: 0; }
+.iget-row:last-child { padding-bottom: 0; }
+.iget-when { font-size: 13px; font-weight: 700; color: var(--accent); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.iget-what { font-size: 16px; line-height: 1.35; color: var(--text); overflow-wrap: anywhere; }
+.iget-what small { display: block; margin-top: 2px; font-size: 12px; color: var(--text-tertiary); }
+.iget-row-week .iget-when { color: #7c5cff; }
+.iget-bar { display: flex; gap: 3px; height: 12px; border-radius: 999px; overflow: hidden; }
+.iget-bar span { min-width: 6px; flex-basis: 0; }
+.iget-key { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 10px; font-size: 14px; color: var(--text-secondary); }
+.iget-key-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.iget-key-item i { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+.iget-key-item b { font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+.iget-quotes { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+.iget-quote { margin: 0; padding: 2px 0 2px 12px; border-left: 3px solid rgba(180, 83, 42, .35); font-size: 15px; line-height: 1.4;
+  color: var(--text); font-style: italic; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.iget-quote::before { content: "\201C"; } .iget-quote::after { content: "\201D"; }
+.iget-sec > .iget-quote + .iget-quote, .iget-sec > .iget-yline + .iget-quote, .iget-sec > .iget-quote + .iget-yline { margin-top: 10px; }
+.iget-yline { font-size: 14px; line-height: 1.45; color: var(--text-secondary); }
+.iget-yline + .iget-yline { margin-top: 6px; }
+.iget-flag { display: flex; gap: 8px; align-items: baseline; margin-top: 12px; padding: 9px 12px; border-radius: 12px; background: var(--card);
+  border: 1px solid rgba(210, 62, 87, .22); color: #8e2c40; font-size: 14px; line-height: 1.4; }
+.iget-flag::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #d23e57; flex: none; transform: translateY(-1px); }
+.iget-flag b { font-weight: 700; }
+.iget-flag + .iget-flag { margin-top: 6px; }
+.iget-go { width: 100%; min-height: 52px; margin-top: 18px; font-size: 17px; }
+.iget-go:focus { outline: none; }
+.iget-go:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(180, 83, 42, .28); }
+.iget-note { display: flex; gap: 12px; margin: 10px 0 0; padding: 12px 14px; border-radius: 14px; background: var(--accent-soft);
+  color: var(--accent-ink); font-size: 15px; font-weight: 600; line-height: 1.4; text-align: left; overflow-wrap: anywhere; }
+.iget-note::before { content: ""; width: 4px; border-radius: 2px; background: var(--accent); flex: none; }
 .iget-note[hidden] { display: none; }
-/* v125: the card in rows */
-.iget-sub { font-size: 17px; }
-.iget-list { margin-top: 20px; }
-.iget-head { font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 18px 0 6px; }
-.iget-list > .iget-head:first-child { margin-top: 0; }
-.iget-rows { display: flex; flex-direction: column; gap: 2px; }
-.iget-row { display: grid; grid-template-columns: 72px 1fr; gap: 12px; align-items: baseline; padding: 7px 0; border-bottom: 1px solid var(--border, rgba(60, 40, 20, .1)); }
-.iget-row:last-child { border-bottom: 0; }
-.iget-when { font-size: 14px; font-weight: 600; color: var(--accent); white-space: nowrap; }
-.iget-what { font-size: 16px; line-height: 1.35; overflow-wrap: anywhere; }
-.iget-yday { font-size: 14px; line-height: 1.5; color: var(--text-secondary); }
 
 /* Dismiss control for the morning popup — the explicit exit so a blocking modal
    can never hide the recovery surface (Settings / Sync now / Import / Export). */
@@ -4316,7 +4343,7 @@ button.up-blk:hover { filter: brightness(.97); }
 .people-sheet-link-add input { flex: 1 1 90px; min-width: 0; }
 .people-sheet-link-add select { flex: 1 1 120px; min-width: 0; }
 .people-sheet-err { color: var(--danger); font-size: 13px; }
-.iget-bdays { font-size: 14px; font-weight: 600; color: var(--accent-ink); margin-bottom: 6px; }
+.iget-bdays { padding: 10px 14px; border-radius: 14px; background: rgba(224, 70, 138, .08); font-size: 15px; font-weight: 600; color: #9c2f62; }
 
 /* v130: "Did you do this?" and his to-dos in "What were you doing?" */
 .didit-item { display: flex; flex-direction: column; gap: 3px; padding: 12px 14px; border-radius: 12px; background: var(--surface-inset); }

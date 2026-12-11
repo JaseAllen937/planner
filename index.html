@@ -278,6 +278,7 @@
      to" becomes "I get to". Once a day, on this device. -->
 <div class="modal iget-modal" id="iget-modal" role="dialog" aria-modal="true" aria-labelledby="iget-title">
   <div class="iget-panel">
+    <div class="iget-date" id="iget-date"></div>
     <h2 class="iget-title" id="iget-title">I <span>GET</span> to.</h2>
     <p class="iget-sub" id="iget-sub">Not &ldquo;I have to.&rdquo;</p>
     <div class="iget-list" id="iget-list"></div>
@@ -915,7 +916,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v135';
+const APP_VERSION = 'v136';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -2307,23 +2308,100 @@ function markMorningCardSeen(day) {
   supaFetch(`/morning_card?day=eq.${day}`, { method: 'PATCH', headers: { Prefer: 'return=minimal' },
     body: JSON.stringify({ seen_at: new Date().toISOString() }) }).catch(() => {});
 }
-// v125 (Nov 30, Jase: the card "is very messy and unorganized"): rows of when and what, and Yesterday underneath
-// (hours and what slipped, from the day book, written by Python). Cards from before v125 (plain strings) still show.
-function iGetToCardHtml(card) {
+// v125 (Nov 30, Jase: the card "is very messy and unorganized"): rows of when and what, and Yesterday underneath.
+// v136 (Dec 11, Jase: "to me this is not visually appealing in the slightest"): Today and Yesterday as their own
+// panels. Yesterday is a bar of where the hours went with a key, his words as quotes (two lines each), and downtime
+// over his usual as one flag. The numbers come from Python (card.yday); cards without it show the old lines, neater.
+// Today adds the week list's blocks for today from this device.
+function igetDur(min) {
+  const m = Math.max(0, Math.round(Number(min) || 0));
+  const h = Math.floor(m / 60), r = m % 60;
+  return h ? (r ? `${h}h ${r}m` : `${h}h`) : `${r}m`;
+}
+// Each category's own color; one it doesn't know gets a spare color no other part of the bar is using
+function igetCatColors(labels) {
+  const known = labels.map(label => {
+    const l = String(label || '').trim().toLowerCase();
+    const c = timeCatsAll().concat(TIME_CATS).find(x => x && String(x.label || '').toLowerCase() === l);
+    return c ? c.color : null;
+  });
+  const spare = ['#b4532a', '#5b5fd6', '#9b4f96', '#7a8b2a', '#9a6a3a', '#4f6b8a', '#6f7380'].filter(c => !known.includes(c));
+  let n = 0;
+  return known.map(c => c || spare[n++ % spare.length]);
+}
+function igetWeekToday(today) {
+  const out = [];
+  for (const it of weekItemsList()) {
+    if (!it || it.doneDate || weekItemState(it).done) continue;
+    for (const sl of asArray(it.slots)) {
+      if (sl && sl.date === today && typeof sl.time === 'string') out.push({ time: sl.time, min: Number(sl.min) || 60, text: it.text || '' });
+    }
+  }
+  return out.sort((a, b) => a.time.localeCompare(b.time)).slice(0, IGET_MAX);
+}
+function igetClock(hhmm) {   // "3pm", "3:30pm", like the bot's rows
+  const [h, m] = String(hhmm).split(':').map(Number);
+  return `${((h + 11) % 12) + 1}${m ? ':' + String(m).padStart(2, '0') : ''}${h >= 12 ? 'pm' : 'am'}`;
+}
+// Minutes into the day from the bot's "when" ("11am", "6:30 pm", "at 9pm"), or null when it isn't a clock time
+function igetWhenMins(when) {
+  const m = String(when || '').match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
+  if (!m) return null;
+  const h = (Number(m[1]) % 12) + (/pm/i.test(m[3]) ? 12 : 0);
+  return h * 60 + Number(m[2] || 0);
+}
+function igetYdayHtml(y) {
+  const hours = asArray(y.hours).filter(x => Array.isArray(x) && typeof x[0] === 'string' && Number(x[1]) > 0).slice(0, 6);
+  const total = hours.reduce((n, x) => n + Number(x[1]), 0);
+  const colors = igetCatColors(hours.map(x => x[0]));
+  let html = '';
+  if (hours.length) {
+    html += '<div class="iget-bar" role="img" aria-label="' + escapeHtml(hours.map(x => `${x[0]} ${igetDur(x[1])}`).join(', ')) + '">'
+      + hours.map((x, i) => `<span style="flex-grow:${Number(x[1])};background:${colors[i]}"></span>`).join('') + '</div>'
+      + '<div class="iget-key">' + hours.map((x, i) => `<span class="iget-key-item"><i style="background:${colors[i]}"></i>`
+        + `${escapeHtml(x[0])} <b>${igetDur(x[1])}</b></span>`).join('') + '</div>';
+  }
+  const words = asArray(y.words).filter(w => typeof w === 'string' && w.trim()).slice(0, 2);
+  if (words.length) html += '<div class="iget-quotes">' + words.map(w => `<p class="iget-quote">${escapeHtml(w)}</p>`).join('') + '</div>';
+  const flags = [];
+  if (y.down && Number(y.down.min) > 0 && Number(y.down.usual) >= 0) {
+    flags.push(`<b>Phone + Rest ${igetDur(y.down.min)}</b>, ${igetDur(Number(y.down.min) - Number(y.down.usual))} over your usual ${igetDur(y.down.usual)}`);
+  }
+  for (const p of asArray(y.plans).filter(x => typeof x === 'string' && x.trim()).slice(0, 2)) flags.push(escapeHtml(p));
+  if (flags.length) html += flags.map(f => `<div class="iget-flag"><span>${f}</span></div>`).join('');
+  return { html, total };
+}
+function iGetToCardHtml(card, today) {
   const rows = (Array.isArray(card.items) ? card.items : []).map(x => typeof x === 'string' ? { when: '', what: x } : x)
     .filter(x => x && typeof x.what === 'string' && x.what.trim()).slice(0, IGET_MAX);
+  const week = today ? igetWeekToday(today) : [];
   let html = '';
   // v129: birthdays today, from People (Python puts them on the card)
   const bd = (Array.isArray(card.birthdays) ? card.birthdays : []).filter(x => typeof x === 'string' && x.trim()).slice(0, 3);
   if (bd.length) html += '<div class="iget-bdays">' + bd.map(x => `<div>${escapeHtml(x)}</div>`).join('') + '</div>';
-  if (rows.length) {
-    html += '<div class="iget-head">Today</div><div class="iget-rows">' + rows.map(x =>
-      `<div class="iget-row"><span class="iget-when">${escapeHtml(typeof x.when === 'string' ? x.when : '')}</span>`
-      + `<span class="iget-what">${escapeHtml(x.what)}</span></div>`).join('') + '</div>';
+  if (rows.length || week.length) {
+    // one day in time order: the bot's rows keep their order (untimed first), and week list blocks go in by clock time
+    const all = rows.map((x, i) => ({ k: igetWhenMins(x.when), i, html: `<div class="iget-row"><span class="iget-when">${escapeHtml(typeof x.when === 'string' ? x.when : '')}</span>`
+      + `<span class="iget-what">${escapeHtml(x.what)}</span></div>` }));
+    let last = -1;
+    for (const r of all) { if (r.k == null) r.k = last; else last = r.k; }
+    for (const x of week) {
+      const [h, m] = x.time.split(':').map(Number);
+      all.push({ k: h * 60 + m + 0.5, i: 99, html: `<div class="iget-row iget-row-week"><span class="iget-when">${escapeHtml(igetClock(x.time))}</span>`
+        + `<span class="iget-what">${escapeHtml(x.text)}<small>Week list &middot; ${igetDur(x.min)}</small></span></div>` });
+    }
+    all.sort((a, b) => a.k - b.k || a.i - b.i);
+    html += '<section class="iget-sec"><div class="iget-head">Today</div><div class="iget-rows">' + all.map(r => r.html).join('') + '</div></section>';
   }
-  // v128: three lines (where the hours went, a line in his own words, what slipped)
-  const y = (Array.isArray(card.yesterday) ? card.yesterday : []).filter(x => typeof x === 'string' && x.trim()).slice(0, 3);
-  if (y.length) html += '<div class="iget-head">Yesterday</div><div class="iget-yday">' + y.map(x => `<div>${escapeHtml(x)}</div>`).join('') + '</div>';
+  const y = card.yday && typeof card.yday === 'object' && !Array.isArray(card.yday) ? igetYdayHtml(card.yday) : null;
+  if (y && y.html) {
+    html += `<section class="iget-sec"><div class="iget-head">Yesterday${y.total ? `<span>${igetDur(y.total)} logged</span>` : ''}</div>${y.html}</section>`;
+  } else {
+    // cards from before v136: three lines (where the hours went, a line in his own words, what slipped)
+    const old = (Array.isArray(card.yesterday) ? card.yesterday : []).filter(x => typeof x === 'string' && x.trim()).slice(0, 3);
+    if (old.length) html += '<section class="iget-sec"><div class="iget-head">Yesterday</div>' + old.map(x => /^You: /.test(x)
+      ? `<p class="iget-quote">${escapeHtml(x.slice(5))}</p>` : `<div class="iget-yline">${escapeHtml(x)}</div>`).join('') + '</section>';
+  }
   return html;
 }
 // preview (Settings > Morning card): shows today's card without counting as seen, so the bot can still update it
@@ -2335,9 +2413,11 @@ async function showIGetTo(force, preview) {
   const got = await Promise.race([loadMorningCard(), new Promise(r => setTimeout(() => r(morningCard), MCARD_WAIT_MS))]);
   const card = got && got.day === today ? got.card : null;
   const sub = document.getElementById('iget-sub'), list = document.getElementById('iget-list'), note = document.getElementById('iget-note');
+  const dateEl = document.getElementById('iget-date');
+  if (dateEl) dateEl.textContent = parseYmd(today).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
   if (card && typeof card.line === 'string' && card.line.trim()) {
     sub.textContent = card.line;
-    list.innerHTML = iGetToCardHtml(card);
+    list.innerHTML = iGetToCardHtml(card, today);
     note.textContent = typeof card.note === 'string' ? card.note : '';
     note.hidden = !note.textContent.trim();
     if (!preview) markMorningCardSeen(today);
