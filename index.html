@@ -915,7 +915,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v134';
+const APP_VERSION = 'v135';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -6433,6 +6433,15 @@ const WEEK_CAT_WORDS = {
   business: /\b(work|business|bsi|recoveriq|office|clients?)\b/i,
   exercise: /\b(exercise|gym|workouts?|run|running|lift|lifting|basketball|training)\b/i,
 };
+// v135 (Jase, Dec 10: "i would rather just make it automatically do it"): an item is a work item when its words say so.
+// "work on" and "work out" are left alone ("work on my jump shot", "work out 3 times").
+const WEEK_WORK_WORDS = /\b(bsi|recoveriq|business|clients?|customers?|invoices?|office|work)\b/i;
+const WEEK_NOT_WORK = /\bwork(s|ed|ing)?\s+(on|out)\b|\bworkouts?\b/i;
+function weekLooksWork(text, cat) {
+  const t = String(text || '');
+  if (cat === 'business') return true;
+  return WEEK_WORK_WORDS.test(t.replace(WEEK_NOT_WORK, ' '));
+}
 function weekItemsList() { if (!Array.isArray(state.weekItems)) state.weekItems = []; return state.weekItems; }
 function findWeekItem(id) { return weekItemsList().find(i => i && i.id === id) || null; }
 // The list in use on a day: the newest one made on or before it (a review on Sunday night starts the next one).
@@ -6472,9 +6481,10 @@ function weekParse(text) {
   for (const [id, re] of Object.entries(WEEK_CAT_WORDS)) if (re.test(t)) { out.cat = id; return out; }
   return out;
 }
+// work: true or false as he set it, or null to go by the words.
 function weekNewItem(id, week, text, work, order) {
   const p = weekParse(text);
-  return { id, week, text, work: !!work, target: p.target, unit: p.unit, cat: p.cat, goalId: p.goalId, goalTab: p.goalTab,
+  return { id, week, text, work: work == null ? weekLooksWork(text, p.cat) : !!work, target: p.target, unit: p.unit, cat: p.cat, goalId: p.goalId, goalTab: p.goalTab,
            doneDate: null, slots: [], order, createdAt: nowIso() };
 }
 
@@ -6587,17 +6597,41 @@ function weekSettleRecent() {
   return a || b;
 }
 function weekWorkBlock() { return blocksData().find(b => b && b.needsWeekWork && b.type === 'checkbox') || null; }
-function setWeekWorkBlock(id) {
+function setWeekWorkBlock(id, auto) {
   for (const b of blocksData()) {
     if (!b) continue;
     const on = b.id === id;
-    if (on) b.needsWeekWork = true;
-    else if (b.needsWeekWork) {
+    if (on) {
+      b.needsWeekWork = true;
+      delete b.weekWorkNo;
+      if (auto) b.weekWorkAuto = true; else delete b.weekWorkAuto;
+    } else if (b.needsWeekWork) {
       delete b.needsWeekWork;
+      delete b.weekWorkAuto;
       if (b.heldChecks) delete b.heldChecks;   // held checks were never counted; they don't come back as checks
     }
   }
   weekSettleRecent();
+}
+// v135: the Work habit is found by its name, no picking. A habit named Work wins; else the one habit with "work" in
+// its name (not Workout or Homework). He can still change it on the week page, and "No habit" sticks.
+function weekWorkCandidates() {
+  const habits = blocksData().filter(b => b && b.type === 'checkbox' && !b.weekWorkNo);
+  const exact = habits.filter(b => /^\s*work\s*$/i.test(String(b.label || '')));
+  if (exact.length) return exact;
+  return habits.filter(b => /\bwork\b/i.test(String(b.label || '').replace(WEEK_NOT_WORK, ' ')));
+}
+function weekWorkAutoPick() {
+  if (weekWorkBlock()) return false;
+  const c = weekWorkCandidates();
+  if (c.length !== 1) return false;
+  setWeekWorkBlock(c[0].id, true);
+  return true;
+}
+function weekWorkSetNone() {
+  const off = new Set(weekWorkCandidates());
+  for (const b of blocksData()) if (b && b.type === 'checkbox' && (b.needsWeekWork || off.has(b))) b.weekWorkNo = true;
+  setWeekWorkBlock(null);
 }
 
 // ---- Today: the week card ----
@@ -6701,10 +6735,12 @@ function renderWeek() {
         <input type="text" id="week-add-input" maxlength="${WEEK_TEXT_MAX}" placeholder="Add: List 5 bats, 10 hours of study time, Complete BSI weekly goals">
         <button type="button" class="btn btn-primary" id="week-add-btn">Add</button>
       </div>
-      <div class="review-note">Hours count from the time you log and your focus sessions. A goal's week follows that goal. The goal bot puts open items on your days and moves what didn't happen.</div>
+      <div class="review-note">Hours count from the time you log and your focus sessions. A goal's week follows that goal. Work items are marked from their words (tap Work to change one). The goal bot puts open items on your days and moves what didn't happen.</div>
     </div>
     <div class="vault-section">
       <label class="review-q" for="week-work-block">Work counts only with a work item</label>
+      ${wb && wb.weekWorkAuto ? `<div class="review-note">Found by its name: ${escapeHtml(wb.label || 'Work')}. Change it here if that's the wrong one.</div>`
+        : !wb && !habits.some(b => b.weekWorkNo) ? '<div class="review-note">No habit named Work. Pick the one that\'s for work.</div>' : ''}
       <select id="week-work-block" class="week-select">
         <option value="">No habit</option>
         ${habits.map(b => `<option value="${escapeHtml(b.id)}"${wb && wb.id === b.id ? ' selected' : ''}>${escapeHtml(b.label || 'Habit')}</option>`).join('')}
@@ -6712,7 +6748,7 @@ function renderWeek() {
       <div class="review-note">Checking that habit off counts only on a day you also check off a work item from this list (or log time toward one). Until then it waits. A week with no work items leaves it as it was.</div>
     </div>`;
   const input = document.getElementById('week-add-input');
-  const add = () => { if (weekAdd(input.value, false)) { input.value = ''; saveState(); render(); renderWeek(); } };
+  const add = () => { if (weekAdd(input.value, null)) { input.value = ''; saveState(); render(); renderWeek(); } };
   document.getElementById('week-add-btn').addEventListener('click', add);
   input.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
   body.querySelectorAll('[data-week-act]').forEach(el => el.addEventListener('click', () => {
@@ -6725,7 +6761,8 @@ function renderWeek() {
     saveState(); render(); renderWeek();
   }));
   document.getElementById('week-work-block').addEventListener('change', e => {
-    setWeekWorkBlock(e.target.value || null);
+    if (e.target.value) setWeekWorkBlock(e.target.value);
+    else weekWorkSetNone();
     saveState(); render(); renderWeek();
   });
 }
@@ -6759,7 +6796,7 @@ function weekReviewHtml(night) {
         <input type="text" id="review-week-input" maxlength="${WEEK_TEXT_MAX}" placeholder="List 5 bats, 10 hours of study time, Complete BSI weekly goals">
         <button type="button" class="btn" id="review-week-add">Add</button>
       </div>
-      <div class="review-note">Saved with the review. Hours count from the time you log; a goal's week follows that goal. Mark the work items: the Work habit counts only on a day you check one off.</div>
+      <div class="review-note">Saved with the review. Hours count from the time you log; a goal's week follows that goal. Work items are marked from their words (tap Work to change one): the Work habit counts only on a day you check one off.</div>
     </div>`;
 }
 function weekReviewWire(night) {
@@ -6768,7 +6805,7 @@ function weekReviewWire(night) {
   const draft = reviewDraft.week;
   const redraw = () => { const ae = document.activeElement; sec.outerHTML = weekReviewHtml(night); weekReviewWire(night); if (ae && ae.id === 'review-week-input') document.getElementById('review-week-input').focus(); };
   const input = document.getElementById('review-week-input');
-  const add = () => { const t = input.value.trim().slice(0, WEEK_TEXT_MAX); if (!t) return; draft.add.push({ text: t, work: false }); input.value = ''; redraw(); };
+  const add = () => { const t = input.value.trim().slice(0, WEEK_TEXT_MAX); if (!t) return; draft.add.push({ text: t, work: weekLooksWork(t, weekParse(t).cat) }); input.value = ''; redraw(); };
   document.getElementById('review-week-add').addEventListener('click', add);
   input.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
   sec.querySelectorAll('[data-wr-act]').forEach(el => el.addEventListener('click', () => {
@@ -8227,6 +8264,7 @@ let lastRenderDate = null;
 function render() {
   lastRenderDate = todayDate();
   // v134: a Work habit's check follows the day's work items (time logged toward a work item counts too)
+  if (weekWorkAutoPick()) saveState();   // v135: finds his Work habit by its name
   if (weekSettleRecent()) saveState();
   renderTopbar();
   renderBanner();
@@ -13789,7 +13827,7 @@ function applyInboxRow(row) {
     if (p.week != null && !(typeof p.week === 'string' && INBOX_YMD.test(p.week))) return reject('invalid week');
     const key = p.week || activeWeekKey() || todayDate();
     const order = weekItemsFor(key).reduce((m, i) => Math.max(m, i.order || 0), 0) + 1;
-    weekItemsList().push(weekNewItem(row.op_id, key, text, p.work === true, order));
+    weekItemsList().push(weekNewItem(row.op_id, key, text, p.work === true ? true : null, order));
     return done(null, true);
   }
   if (row.op === 'delete_week_item') {

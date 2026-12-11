@@ -59,6 +59,12 @@ const THU = '2026-12-10T18:00:00';
   check('the list is its own thing: no to-dos were made', await page.evaluate(() => !state.items.some(i => /bats|HVAC/.test(i.title || ''))));
   await page.click('[data-week-act="work"][data-id="' + await page.evaluate(() => weekItemsFor(activeWeekKey())[3].id) + '"]');
   check('the Work chip marks a work item', await page.evaluate(() => weekItemsFor(activeWeekKey())[3].work === true));
+  // v135: work items are marked from their words; his tap wins and stays
+  check('v135: "Complete BSI weekly goals" is marked work from its words, "List 5 bats" and "10 hours of study time" aren\'t',
+    await page.evaluate(() => { const xs = weekItemsFor(activeWeekKey()); return xs[2].work === true && !xs[0].work && !xs[1].work; }));
+  await page.click('[data-week-act="work"][data-id="' + await page.evaluate(() => weekItemsFor(activeWeekKey())[2].id) + '"]');
+  await page.evaluate(() => { render(); renderWeek(); });
+  check('v135: tapping Work off one keeps it off', await page.evaluate(() => weekItemsFor(activeWeekKey())[2].work === false));
 
   // 3. Hours from what he logs, and focus sessions, overlaps once
   await page.evaluate(() => {
@@ -85,8 +91,13 @@ const THU = '2026-12-10T18:00:00';
 
   // 5. The Work habit: it counts only with a work item that day
   await page.evaluate(() => { openWeekView(); });
+  check('v135: his habit named Work is found by itself, no picking', await page.evaluate(() => findBlock('b-work').needsWeekWork === true
+    && findBlock('b-work').weekWorkAuto === true && document.getElementById('week-work-block').value === 'b-work'
+    && /Found by its name: Work/.test(document.getElementById('week-body').textContent)));
   await page.selectOption('#week-work-block', 'b-work');
   check('the page sets which habit is Work', await page.evaluate(() => findBlock('b-work').needsWeekWork === true));
+  check('v135: once he picks it himself, the page stops saying it was found by name', await page.evaluate(() => !findBlock('b-work').weekWorkAuto
+    && !/Found by its name/.test(document.getElementById('week-body').textContent)));
   await page.evaluate(() => { closeWeekView(); toggleBlockToday('b-work'); });
   let w = await page.evaluate(() => ({ c: !!(findBlock('b-work').checks || {})['2026-12-10'], h: !!(findBlock('b-work').heldChecks || {})['2026-12-10'] }));
   check('Work checked with no work item done today is held, not counted', !w.c && w.h, JSON.stringify(w));
@@ -176,6 +187,11 @@ const THU = '2026-12-10T18:00:00';
   await page.fill('#review-week-input', 'Text 2 brokers');
   await page.press('#review-week-input', 'Enter');
   await page.click('#review-week [data-wr-act="work"][data-i="1"]');
+  await page.fill('#review-week-input', 'Send client invoices');
+  await page.click('#review-week-add');
+  check('v135: in the review, an item whose words are work comes marked Work', await page.evaluate(() => reviewDraft.week.add.map(d => d.work).join() === 'false,true,true'
+    && document.querySelector('#review-week [data-wr-act="work"][data-i="2"]').classList.contains('on')));
+  await page.click('#review-week [data-wr-act="del"][data-i="2"]');
   await page.fill('#review-q1', 'A fine week');
   await page.evaluate(() => { reviewDraft.q1 = 'A fine week'; });
   await page.click('#review-save-btn');
@@ -207,6 +223,50 @@ const THU = '2026-12-10T18:00:00';
     return !mergeStates(here, there, null).weekItems.some(i => i.id === 'wgone');
   });
   check('an item deleted on one device stays deleted after a sync merge', keptGone);
+
+  // 10a. v135: which habit is Work, by itself
+  const pick = await page.evaluate(() => {
+    const save = JSON.parse(JSON.stringify(state.blocks));
+    const hab = (id, label) => ({ id, spaceId: 'sp-life', order: 5, createdAt: '2026-11-01T00:00:00Z', label, type: 'checkbox', recurrence: { kind: 'daily' }, checks: {} });
+    const run = labels => { state.blocks = labels.map((l, i) => hab('h' + i, l)); weekWorkAutoPick(); const b = weekWorkBlock(); return b ? b.label : null; };
+    const out = {
+      exact: run(['Workout', 'Work', 'BSI work']),
+      fuzzy: run(['Workout', 'Office work']),
+      none: run(['Workout', 'Homework', 'Work out', 'Read']),
+      two: run(['Office work', 'BSI work']),
+    };
+    state.blocks = save;
+    return out;
+  });
+  check('v135: a habit named Work wins; else the one with "work" in its name; never Workout, Homework or Work out; two of them picks neither',
+    pick.exact === 'Work' && pick.fuzzy === 'Office work' && pick.none === null && pick.two === null, JSON.stringify(pick));
+  await page.evaluate(() => openWeekView());
+  await page.selectOption('#week-work-block', '');
+  await page.evaluate(() => { render(); renderWeek(); });
+  check('v135: choosing "No habit" sticks, even after the app redraws', await page.evaluate(() => !weekWorkBlock() && findBlock('b-work').weekWorkNo === true
+    && !/No habit named Work/.test(document.getElementById('week-body').textContent)));
+  await page.selectOption('#week-work-block', 'b-work');
+  check('v135: picking it again turns it back on', await page.evaluate(() => findBlock('b-work').needsWeekWork === true && !findBlock('b-work').weekWorkNo && !findBlock('b-work').weekWorkAuto));
+  check('v135: with no Work habit, the page says to pick one', await page.evaluate(() => {
+    const save = JSON.parse(JSON.stringify(state.blocks));
+    state.blocks = [{ id: 'hr', spaceId: 'sp-life', order: 5, createdAt: '2026-11-01T00:00:00Z', label: 'Read', type: 'checkbox', recurrence: { kind: 'daily' }, checks: {} }];
+    renderWeek();
+    const ok = /No habit named Work\. Pick the one that's for work\./.test(document.getElementById('week-body').textContent);
+    state.blocks = save; renderWeek();
+    return ok; }));
+  const words = await page.evaluate(() => ['8 hours of BSI work', 'Send client invoices', 'RecoverIQ demo for 2 shops', 'Work on my jump shot',
+    'Work out 3 times', '6 hours of work', 'Finish homework', 'List 5 bats'].map(t => weekLooksWork(t, weekParse(t).cat)));
+  check('v135: work from the words: BSI, clients, invoices, RecoverIQ and hours of work are; "work on", "work out", homework and bats aren\'t',
+    words.join() === 'true,true,true,false,false,true,false,false', words.join());
+  check('v135: hours in his business category are work whatever the words, and his own No stays no', await page.evaluate(() =>
+    weekLooksWork('3 hours of shop calls', 'business') === true && weekLooksWork('3 hours of shop calls', 'school') === false
+    && weekNewItem('x1', '2026-12-13', 'Send client invoices', false, 1).work === false && weekNewItem('x2', '2026-12-13', 'Send client invoices', null, 1).work === true));
+  r = await apply({ op_id: 'aw-1', op: 'add_week_item', payload: { text: 'Send client invoices' } });
+  const r2 = await apply({ op_id: 'aw-2', op: 'add_week_item', payload: { text: 'Call mom', work: true } });
+  const r3 = await apply({ op_id: 'aw-3', op: 'add_week_item', payload: { text: 'Fold laundry', work: false } });
+  check('v135: a bot\'s item is work by its words, or when it says so', r.status === 'applied' && r2.status === 'applied' && r3.status === 'applied'
+    && await page.evaluate(() => findWeekItem('aw-1').work === true && findWeekItem('aw-2').work === true && findWeekItem('aw-3').work === false));
+  await page.evaluate(() => { for (const id of ['aw-1', 'aw-2', 'aw-3']) weekDelete(id); saveState(); });
 
   // 10. Edges
   check('a number of hours over a week\'s worth isn\'t hours', await page.evaluate(() => weekParse('200 hours of reading').target === null));
