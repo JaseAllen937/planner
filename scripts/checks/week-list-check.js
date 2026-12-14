@@ -268,6 +268,30 @@ const THU = '2026-12-10T18:00:00';
     && await page.evaluate(() => findWeekItem('aw-1').work === true && findWeekItem('aw-2').work === true && findWeekItem('aw-3').work === false));
   await page.evaluate(() => { for (const id of ['aw-1', 'aw-2', 'aw-3']) weekDelete(id); saveState(); });
 
+  // 10b. v137 (Dec 14, Jase after his Hub review: "it never sent the list"): the Hub carries and drops like the app
+  await page.evaluate(() => {
+    weekItemsList().push({ id: 'h-old1', week: '2027-02-07', text: 'Send client invoices', work: false, slots: [], order: 1, createdAt: '2027-02-07T23:00:00Z' },
+      { id: 'h-old2', week: '2027-02-07', text: 'List 5 bats', work: false, slots: [], order: 2, createdAt: '2027-02-07T23:00:00Z' },
+      { id: 'h-old3', week: '2027-02-07', text: 'Clean the car', work: false, slots: [], order: 3, createdAt: '2027-02-07T23:00:00Z' });
+  });
+  check('v137: before the Hub does anything, all three are offered', JSON.stringify(await page.evaluate(() => weekReviewOpen('2027-02-14').map(i => i.id))) === '["h-old1","h-old2","h-old3"]');
+  r = await apply({ op_id: 'h-c1', op: 'add_week_item', payload: { text: 'Send client invoices', work: false, week: '2027-02-14', carried_from: 'h-old1' } });
+  check('v137: a carried item keeps where it came from and its own Work setting', r.status === 'applied' && await page.evaluate(() => {
+    const it = findWeekItem('h-c1'); return it.week === '2027-02-14' && it.carriedFrom === 'h-old1' && it.work === false; }));
+  r = await apply({ op_id: 'h-c2', op: 'add_week_item', payload: { text: 'x', week: '2027-02-14', carried_from: 'nope' } });
+  check('v137: carrying an item that isn\'t there is refused', r.status === 'rejected' && await page.evaluate(() => !findWeekItem('h-c2')));
+  r = await apply({ op_id: 'h-d1', op: 'edit_week_item', payload: { item_id: 'h-old2', set: { dropped_for: '2027-02-14' } } });
+  check('v137: a dropped item is marked for that night', r.status === 'applied' && await page.evaluate(() => findWeekItem('h-old2').droppedFor === '2027-02-14'));
+  check('v137: the app\'s own review doesn\'t offer them again', JSON.stringify(await page.evaluate(() => weekReviewOpen('2027-02-14').map(i => i.id))) === '["h-old3"]');
+  r = await apply({ op_id: 'h-d2', op: 'edit_week_item', payload: { item_id: 'h-old2', set: { dropped_for: null } } });
+  check('v137: Undo of a drop puts it back on offer', r.status === 'applied' && await page.evaluate(() => !('droppedFor' in findWeekItem('h-old2'))
+    && weekReviewOpen('2027-02-14').some(i => i.id === 'h-old2')));
+  r = await apply({ op_id: 'h-d3', op: 'edit_week_item', payload: { item_id: 'h-old2', set: { dropped_for: 'Sunday' } } });
+  const r4 = await apply({ op_id: 'h-c4', op: 'add_week_item', payload: { text: 'Call 2 brokers about the bundle', week: '2027-02-14' } });
+  check('v137: a bad date is refused; a new item from the Hub still goes by its words', r.status === 'rejected' && r4.status === 'applied'
+    && await page.evaluate(() => findWeekItem('h-c4').work === false && !findWeekItem('h-c4').carriedFrom));
+  await page.evaluate(() => { for (const id of ['h-old1', 'h-old2', 'h-old3', 'h-c1', 'h-c4']) weekDelete(id); saveState(); });
+
   // 10. Edges
   check('a number of hours over a week\'s worth isn\'t hours', await page.evaluate(() => weekParse('200 hours of reading').target === null));
   check('"Other" isn\'t a category an hours item counts', await page.evaluate(() => weekParse('2 hours of other stuff').cat === null && weekParse('2 hours of other stuff').target === 2));

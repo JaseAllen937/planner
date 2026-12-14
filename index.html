@@ -916,7 +916,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v136';
+const APP_VERSION = 'v137';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -13905,9 +13905,13 @@ function applyInboxRow(row) {
     const text = typeof p.text === 'string' ? p.text.trim() : '';
     if (!text || text.length > WEEK_TEXT_MAX) return reject('invalid text');
     if (p.week != null && !(typeof p.week === 'string' && INBOX_YMD.test(p.week))) return reject('invalid week');
+    if (p.carried_from != null && !(typeof p.carried_from === 'string' && findWeekItem(p.carried_from))) return reject('carried item not found');
     const key = p.week || activeWeekKey() || todayDate();
     const order = weekItemsFor(key).reduce((m, i) => Math.max(m, i.order || 0), 0) + 1;
-    weekItemsList().push(weekNewItem(row.op_id, key, text, p.work === true ? true : null, order));
+    const it = weekNewItem(row.op_id, key, text, typeof p.work === 'boolean' && p.carried_from ? p.work : (p.work === true ? true : null), order);
+    // v137 (Dec 14): the Hub's Sunday review carries an item over the way the app's review does, so neither offers it again
+    if (p.carried_from) it.carriedFrom = p.carried_from;
+    weekItemsList().push(it);
     return done(null, true);
   }
   if (row.op === 'delete_week_item') {
@@ -13933,10 +13937,14 @@ function applyInboxRow(row) {
       } else if (k === 'cat') {
         if (set.cat !== null && !timeCatIds().includes(set.cat)) return reject('unknown category');
         next.cat = set.cat;
+      } else if (k === 'dropped_for') {   // v137: dropped in the Hub's Sunday review for that night (null undoes it)
+        if (set.dropped_for !== null && !(typeof set.dropped_for === 'string' && INBOX_YMD.test(set.dropped_for))) return reject('invalid dropped_for');
+        next.droppedFor = set.dropped_for;
       } else return reject('invalid field ' + k);
     }
     if (Object.keys(next).every(k => JSON.stringify(it[k] ?? null) === JSON.stringify(next[k] ?? null))) return done('already so');
     Object.assign(it, next);
+    if (it.droppedFor == null) delete it.droppedFor;
     weekSettleRecent();
     return done(null, true);
   }
