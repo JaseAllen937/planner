@@ -916,7 +916,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v138';
+const APP_VERSION = 'v139';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -1465,6 +1465,7 @@ function ensureShape(s) {
   }
   if (!Array.isArray(s.weeklyReviews)) s.weeklyReviews = [];
   if (!Array.isArray(s.weekItems)) s.weekItems = [];   // v134: the week list
+  if (!Array.isArray(s.timeProjects)) s.timeProjects = [];   // v139: projects under his categories
 
   // ---- v15: People (active relationship memory). Add-only; no seeding. People,
   // contacts (dated conversation events), and threads (open loops per person) are
@@ -1597,6 +1598,7 @@ function seedState() {
     goalMilestones: [],
     weeklyReviews: [],
     weekItems: [],           // v134: the week list
+    timeProjects: [],        // v139: projects the tracking bot makes from his words
     people: [],
     contacts: [],
     threads: [],
@@ -6578,15 +6580,25 @@ function weekFocusCounts(typeId, cat) {
 }
 // Time toward an hours item between two moments: logged time in its category (or tagged with it) and matching focus
 // sessions, overlaps counted once.
+// v139: an hours item whose words name a project ("25 hours on BSI") counts that project, not its whole category
+function weekItemProject(it) {
+  if (!it || it.unit !== 'h') return null;
+  return timeProjectFromWords(it.text);
+}
+// A focus session counts toward a project when its type or what he got done names it
+function weekFocusForProject(f, pj) {
+  return timeProjectAt(pj, focusTypeLabel(f.type) || '') >= 0 || timeProjectAt(pj, f.done || '') >= 0;
+}
 function weekHoursMs(it, startMs, endMs) {
-  if (!it || !it.cat || !(endMs > startMs)) return 0;
+  const pj = weekItemProject(it);
+  if (!it || !(it.cat || pj) || !(endMs > startMs)) return 0;
   const spans = [];
   for (const r of timeLogLive()) {
-    if (r.cat !== it.cat && !timeEntryTags(r).includes(it.cat)) continue;
+    if (pj ? r.project !== pj.id : (r.cat !== it.cat && !timeEntryTags(r).includes(it.cat))) continue;
     spans.push([Date.parse(r.start), Date.parse(r.end)]);
   }
   for (const f of asArray(state.focusSessions)) {
-    if (!f || !f.start || !f.end || !weekFocusCounts(f.type, it.cat)) continue;
+    if (!f || !f.start || !f.end || !(pj ? weekFocusForProject(f, pj) : weekFocusCounts(f.type, it.cat))) continue;
     for (const [a, b] of upFocusPieces(f.start, f.end, f.pauses)) spans.push([a, b]);
   }
   const clipped = spans.map(([a, b]) => [Math.max(a, startMs), Math.min(b, endMs)]).filter(([a, b]) => b > a)
@@ -6616,7 +6628,8 @@ function weekItemState(it, nowMs = Date.now()) {
   if (it.unit === 'h' && it.target > 0) {
     const have = Math.round(weekHoursMs(it, weekWindowStart(it.week), nowMs) / 360000) / 10;
     return { kind: 'hours', have, need: it.target, done: !!it.doneDate || have >= it.target,
-             label: it.cat ? `${fmtNum(have)} of ${fmtNum(it.target)} h ${timeCat(it.cat).label}` : `${fmtNum(it.target)} h: pick what counts` };
+             label: weekItemProject(it) ? `${fmtNum(have)} of ${fmtNum(it.target)} h ${weekItemProject(it).label}`
+               : it.cat ? `${fmtNum(have)} of ${fmtNum(it.target)} h ${timeCat(it.cat).label}` : `${fmtNum(it.target)} h: pick what counts` };
   }
   return { kind: 'check', done: !!it.doneDate, label: '' };
 }
@@ -9535,6 +9548,39 @@ function timeCatFromWords(text) {
   }
   return best;
 }
+// ---- v139 (Dec 14, Jase: "I like the categories but they are too broad to accurately describe. What is tracking but
+// can make specific categories itself based off what I say"): projects. A second, specific level under his
+// categories (Business > AgendaAI, Business > BSI, Business > Roblox game) that the PC's project sorter makes from his
+// words. He never picks one; an entry gets one from its words here, or from the sorter. Hours can count by project.
+const TIME_PROJECT_LABEL_MAX = 30, TIME_PROJECT_WORDS_MAX = 8;
+function timeProjectsLive() {
+  const tomb = (state.meta && state.meta.tombstones) || {};
+  return asArray(state.timeProjects).filter(p => p && typeof p.id === 'string' && typeof p.label === 'string' && p.label.trim()
+    && !isTombstoned(tomb, 'timeProjects', p));
+}
+function timeProject(id) { return id ? timeProjectsLive().find(p => p.id === id) || null : null; }
+function timeProjectTerms(p) {
+  return [p.label].concat(asArray(p.words)).map(w => String(w || '').trim()).filter(w => w.length >= 2);
+}
+// Where in his words a project shows up first (its name or one of its words, as whole words), or -1
+function timeProjectAt(p, text) {
+  let best = -1;
+  for (const w of timeProjectTerms(p)) {
+    const m = new RegExp('(^|[^a-z0-9])' + weekEscRe(w.toLowerCase()) + '(?![a-z0-9])', 'i').exec(String(text || '').toLowerCase());
+    if (m) { const at = m.index + m[1].length; if (best < 0 || at < best) best = at; }
+  }
+  return best;
+}
+// The project his words name first ("Roblox idea, cleaning, bsi" is Roblox: the first thing is the main thing)
+function timeProjectFromWords(text) {
+  let best = null, at = -1;
+  for (const p of timeProjectsLive()) {
+    const i = timeProjectAt(p, text);
+    if (i >= 0 && (at < 0 || i < at)) { best = p; at = i; }
+  }
+  return best;
+}
+function timeEntryProject(r) { return r ? timeProject(r.project) : null; }
 const TIME_ENTRY_MAX_H = 16;
 const UP_GAP_MIN = 15;              // a gap shorter than this is never asked about or striped
 const UP_DAY_H = 6;                 // the day runs 6 AM to 6 AM
@@ -9720,8 +9766,9 @@ function upSegments(date, nowMs = Date.now(), range = null) {
   }
   for (const r of timeLogLive()) {
     const c = timeCat(r.cat);
-    const label = [c.label].concat(timeEntryTags(r).map(t => timeCat(t).label)).join(' + ');   // v128: "Business + Phone"
-    add(Date.parse(r.start), Date.parse(r.end), { kind: 'entry', label, hoursLabel: c.label, color: c.color, covers: true, id: r.id,
+    const pj = timeEntryProject(r);   // v139: "Business · AgendaAI"
+    const label = [c.label].concat(timeEntryTags(r).map(t => timeCat(t).label)).join(' + ') + (pj ? ' · ' + pj.label : '');   // v128: "Business + Phone"
+    add(Date.parse(r.start), Date.parse(r.end), { kind: 'entry', label, hoursLabel: c.label, project: pj ? pj.label : null, color: c.color, covers: true, id: r.id,
       sub: r.note || (r.by && r.by !== 'jase' ? 'From the Hub' : '') });
   }
   // v134: where the goal bot put week list items (planned, not tracked: they never cover the time)
@@ -9803,7 +9850,11 @@ function upSoFar(date, nowMs = Date.now()) {
     if (s) tracked += b - a; else if (b > since) open += b - a;
     const last = bar[bar.length - 1];
     if (last && last.label === label) last.ms += b - a; else bar.push({ label, color, ms: b - a });
-    if (s) { const t = totals.get(label) || { label, color, ms: 0 }; t.ms += b - a; totals.set(label, t); }
+    if (s) {
+      const t = totals.get(label) || { label, color, ms: 0, projects: new Map() };
+      t.ms += b - a; totals.set(label, t);
+      if (s.kind === 'entry' && s.project) t.projects.set(s.project, (t.projects.get(s.project) || 0) + (b - a));   // v139
+    }
   }
   return { bar, totals: [...totals.values()].sort((a, b) => b.ms - a.ms), tracked, open };
 }
@@ -9916,7 +9967,12 @@ function upSoFarHtml(date, nowMs) {
   const bar = sf.bar.map(x => x.color
     ? `<span style="flex:${x.ms};background:${x.color}" title="${escapeHtml(x.label)}"></span>`
     : `<span class="up-bar-gap" style="flex:${x.ms}" title="${escapeHtml(x.label)}"></span>`).join('');
-  const legend = sf.totals.map(t => `<span><i style="background:${t.color}"></i>${escapeHtml(t.label)} ${upLen(t.ms)}</span>`).join('');
+  // v139: a category's projects under it ("Business 3h 59m: AgendaAI 2h, BSI 1h")
+  const legend = sf.totals.map(t => {
+    const pj = t.projects ? [...t.projects.entries()].sort((a, b) => b[1] - a[1]) : [];
+    return `<span><i style="background:${t.color}"></i>${escapeHtml(t.label)} ${upLen(t.ms)}${pj.length
+      ? `<small class="up-legend-proj">: ${pj.map(([n, ms]) => `${escapeHtml(n)} ${upLen(ms)}`).join(', ')}</small>` : ''}</span>`;
+  }).join('');
   return `<div class="up-sofar">
     <div class="up-sofar-head"><strong>${date === upNightDay(nowMs) ? 'Today so far' : 'That day'}</strong>
       <span>${upLen(sf.tracked)} tracked${sf.open ? ` · <b>${upLen(sf.open)} to fill in</b>` : ''}</span></div>
@@ -10216,7 +10272,9 @@ function upGapCatsHtml() {
   const chosen = upGapChosen();
   const head = gapState.cat && gapState.auto ? 'Picked from your words. Tap another to change it.'
     : 'Pick one or more. The first one counts the hours.';
+  const proj = timeProjectFromWords(gapState.note);
   return `<div class="gap-cats-head">${head}</div>
+    ${proj ? `<div class="gap-project">Project: <b>${escapeHtml(proj.label)}</b> <span>from your words</span></div>` : ''}
     <div class="gap-cats">${timeCatsAll().filter(c => c.id !== 'unknown').map(c => { const i = chosen.indexOf(c.id); return `
       <button type="button" class="gap-cat${i === 0 ? ' on' : i > 0 ? ' on tag' : ''}${i === 0 && gapState.auto ? ' auto' : ''}" style="--c:${c.color}" data-gap-act="cat" data-cat="${escapeHtml(c.id)}" aria-pressed="${i >= 0}">
         <i></i><span>${escapeHtml(c.label)}</span>${i > 0 ? '<b class="gap-also">also</b>' : ''}</button>`; }).join('')}</div>`;
@@ -10244,9 +10302,11 @@ function upSaveTime(cat, note, guessId, tags) {
   const clean = String(note || '').trim().slice(0, TIME_NOTE_MAX);
   const tg = upCleanTags(cat, tags);
   const todo = cat !== 'unknown' && gapState.todo && state.items.some(x => x && x.id === gapState.todo) ? gapState.todo : null;
+  const pj = cat !== 'unknown' ? timeProjectFromWords(clean) : null;   // v139: the project his words name, if any
   if (gapState.mode === 'edit') {
     const r = state.timeLog.find(x => x && x.id === gapState.entryId);
     if (r) {
+      if (pj) r.project = pj.id; else if (r.note !== clean) delete r.project;   // new words, new project (the sorter rereads them)
       r.cat = cat; r.note = clean; if (tg.length) r.tags = tg; else delete r.tags;
       if (todo) r.todo = todo; else delete r.todo;
       r.updatedAt = nowIso();
@@ -10256,6 +10316,7 @@ function upSaveTime(cat, note, guessId, tags) {
       const rec = { id: uuid(), start: new Date(a).toISOString(), end: new Date(b).toISOString(), cat, note: clean, by: 'jase',
         insteadOf: gapState.item, createdAt: nowIso() };
       if (tg.length) rec.tags = tg;
+      if (pj) rec.project = pj.id;
       if (todo) rec.todo = todo;
       state.timeLog.push(rec);
     }
@@ -10263,6 +10324,7 @@ function upSaveTime(cat, note, guessId, tags) {
     const g = gapState.gap, end = gapState.splitAt || (g.live ? Math.max(g.end, Date.now()) : g.end);
     const rec = { id: uuid(), start: new Date(g.start).toISOString(), end: new Date(end).toISOString(), cat, note: clean, by: 'jase', createdAt: nowIso() };
     if (tg.length) rec.tags = tg;
+    if (pj) rec.project = pj.id;
     if (guessId) rec.guess = String(guessId);
     if (todo) rec.todo = todo;
     state.timeLog.push(rec);
@@ -10307,7 +10369,8 @@ function gapSheetInput(e) {
   if (e.target.id !== 'gap-note' || !gapState) return;
   gapState.note = e.target.value;
   if (!gapState.cat || gapState.auto) {
-    const g = timeCatFromWords(gapState.note);
+    const pj = timeProjectFromWords(gapState.note);   // v139: a project his words name brings its category
+    const g = timeCatFromWords(gapState.note) || (pj && timeCatIds().includes(pj.cat) ? pj.cat : null);
     gapState.cat = g;
     gapState.auto = !!g;
     gapState.tags = [];
@@ -12408,6 +12471,8 @@ const MERGE_COLLECTIONS = [
   { key: 'timeLog',  get: s => s.timeLog,  set: (s, v) => { s.timeLog = v; } },
   // v128: his own time categories (a removed one is hidden, never deleted)
   { key: 'timeCats', get: s => s.timeCats, set: (s, v) => { s.timeCats = v; } },
+  // v139: projects (union by id + tombstones, like goals)
+  { key: 'timeProjects', get: s => s.timeProjects, set: (s, v) => { s.timeProjects = v; } },
   // v130: "No" to "Did you do this?" (union by id + tombstones, so his answer on one device holds on the other)
   { key: 'notDone',  get: s => s.notDone,  set: (s, v) => { s.notDone = v; } }
 ];
@@ -13282,11 +13347,14 @@ const INBOX_V104_OPS = ['edit_item', 'delete_item', 'uncomplete_item', 'uncheck_
   'add_goal', 'edit_goal', 'delete_goal', 'add_milestone', 'edit_milestone', 'check_milestone', 'uncheck_milestone',
   'delete_milestone', 'restore_milestone', 'set_focus_done',
   // v134: the week list from the PC
-  'add_week_item', 'delete_week_item', 'edit_week_item', 'check_week_item', 'uncheck_week_item', 'place_week_item'];
+  'add_week_item', 'delete_week_item', 'edit_week_item', 'check_week_item', 'uncheck_week_item', 'place_week_item',
+  // v139: projects
+  'add_time_project', 'edit_time_project', 'delete_time_project', 'set_entry_project'];
 // v110: rows sent together share created_at, so a new person goes in before the
 // conversation logged with them, and removing a person waits for their
 // conversations to go first (Undo sends both at once).
-const INBOX_RANK = { add_person: 0, delete_person: 2, add_goal: 0, delete_goal: 2, add_week_item: 0, delete_week_item: 2 };   // v133: a goal before its tasks, its tasks before it goes
+const INBOX_RANK = { add_person: 0, delete_person: 2, add_goal: 0, delete_goal: 2, add_week_item: 0, delete_week_item: 2,
+  add_time_project: 0, delete_time_project: 2 };   // v139: a project before the entries that name it   // v133: a goal before its tasks, its tasks before it goes
 const INBOX_NAME_MAX = 80, INBOX_ABOUT_MAX = 240, INBOX_RECAP_MAX = 2000, INBOX_NOTE_MAX = 400;
 const INBOX_REVIEW_KEYS = ['q1', 'q2', 'q3', 'q4', 'q5', 'social'];
 const INBOX_REVIEW_MAX = 4000;
@@ -13916,6 +13984,81 @@ function applyInboxRow(row) {
     have.hidden = true;
     have.updatedAt = nowIso();
     return done(null, true);
+  }
+
+  // ---- v139 (Dec 14): projects from the PC's project sorter and the Hub ----
+  const projWords = v => Array.isArray(v) ? [...new Set(v.map(w => inboxText(w, TIME_PROJECT_LABEL_MAX)).filter(w => w && w.length >= 2))].slice(0, TIME_PROJECT_WORDS_MAX) : null;
+  const setEntries = (list, pid) => {   // [{entry_id, project_id}] or ids with one project; returns how many changed
+    let n = 0;
+    for (const x of list) {
+      const id = typeof x === 'string' ? x : x && x.entry_id;
+      const to = typeof x === 'string' ? pid : x && x.project_id;
+      const r = asArray(state.timeLog).find(e => e && e.id === id);
+      if (!r || isTombstoned(tomb, 'timeLog', r)) continue;
+      if ((r.project || null) === (to || null)) continue;
+      if (to) r.project = to; else delete r.project;
+      r.updatedAt = nowIso();
+      n++;
+    }
+    return n;
+  };
+  if (row.op === 'add_time_project') {
+    if (timeProjectsLive().some(x => x.id === row.op_id)) return done('already present');
+    if (tomb['timeProjects:' + row.op_id]) return done('deleted in app');
+    const label = inboxText(p.label, TIME_PROJECT_LABEL_MAX);
+    if (!label) return reject('label: 1 to ' + TIME_PROJECT_LABEL_MAX + ' characters');
+    if (p.cat != null && !timeCatIds().includes(p.cat)) return reject('unknown category');
+    if (p.words != null && !Array.isArray(p.words)) return reject('words: a list');
+    if (p.entries != null && !(Array.isArray(p.entries) && p.entries.length <= 300)) return reject('entries: at most 300 ids');
+    if (timeProjectsLive().some(x => x.label.toLowerCase() === label.toLowerCase())) return reject('a project with that name exists');
+    if (!Array.isArray(state.timeProjects)) state.timeProjects = [];
+    state.timeProjects.push({ id: row.op_id, label, cat: p.cat || null, words: projWords(p.words) || [], by: 'pc', createdAt: createdAt.toISOString() });
+    if (Array.isArray(p.entries)) setEntries(p.entries, row.op_id);   // Undo of a removed project brings its entries back to it
+    return done(null, true);
+  }
+  if (row.op === 'edit_time_project') {
+    const pj = timeProject(p.project_id);
+    if (!pj) return reject('project not found');
+    const set = (p.set && typeof p.set === 'object' && !Array.isArray(p.set)) ? p.set : null;
+    if (!set || !Object.keys(set).length) return reject('nothing to change');
+    const next = {};
+    for (const k of Object.keys(set)) {
+      if (k === 'label') {
+        const l = inboxText(set.label, TIME_PROJECT_LABEL_MAX);
+        if (!l) return reject('label: 1 to ' + TIME_PROJECT_LABEL_MAX + ' characters');
+        if (timeProjectsLive().some(x => x.id !== pj.id && x.label.toLowerCase() === l.toLowerCase())) return reject('a project with that name exists');
+        next.label = l;
+      } else if (k === 'cat') {
+        if (set.cat !== null && !timeCatIds().includes(set.cat)) return reject('unknown category');
+        next.cat = set.cat;
+      } else if (k === 'words') {
+        const w = projWords(set.words);
+        if (!w) return reject('words: a list');
+        next.words = w;
+      } else return reject('invalid field ' + k);
+    }
+    if (Object.keys(next).every(k => JSON.stringify(pj[k] ?? null) === JSON.stringify(next[k] ?? null))) return done('already so');
+    const rec = state.timeProjects.find(x => x && x.id === pj.id);
+    Object.assign(rec, next, { updatedAt: nowIso() });
+    return done(null, true);
+  }
+  if (row.op === 'delete_time_project') {
+    const pj = timeProject(p.project_id);
+    if (!pj) return done('already deleted');
+    setEntries(timeLogLive().filter(r => r.project === pj.id).map(r => r.id), null);
+    tombstone('timeProjects', pj.id);
+    state.timeProjects = asArray(state.timeProjects).filter(x => !x || x.id !== pj.id);
+    return done(null, true);
+  }
+  if (row.op === 'set_entry_project') {
+    const list = Array.isArray(p.entries) ? p.entries : null;
+    if (!list || !list.length || list.length > 300) return reject('entries: 1 to 300');
+    for (const x of list) {
+      if (!x || typeof x.entry_id !== 'string') return reject('entries: {entry_id, project_id}');
+      if (x.project_id != null && !timeProject(x.project_id)) return reject('project not found');
+    }
+    const n = setEntries(list);
+    return n ? done(null, true) : done('already so');
   }
 
   // ---- v134 (Dec 10): the week list from the PC (the goal bot, the tracking bot, the Hub) ----
