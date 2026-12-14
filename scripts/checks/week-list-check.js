@@ -192,6 +192,11 @@ const THU = '2026-12-10T18:00:00';
   check('v135: in the review, an item whose words are work comes marked Work', await page.evaluate(() => reviewDraft.week.add.map(d => d.work).join() === 'false,true,true'
     && document.querySelector('#review-week [data-wr-act="work"][data-i="2"]').classList.contains('on')));
   await page.click('#review-week [data-wr-act="del"][data-i="2"]');
+  await page.fill('#review-week-input', 'Read 2 books, call mom');
+  await page.click('#review-week-add');
+  check('v138: in the review, a typed line becomes one draft item each', await page.evaluate(() => reviewDraft.week.add.slice(2).map(d => d.text).join('|') === 'Read 2 books|Call mom'));
+  await page.click('#review-week [data-wr-act="del"][data-i="3"]');
+  await page.click('#review-week [data-wr-act="del"][data-i="2"]');
   await page.fill('#review-q1', 'A fine week');
   await page.evaluate(() => { reviewDraft.q1 = 'A fine week'; });
   await page.click('#review-save-btn');
@@ -291,6 +296,24 @@ const THU = '2026-12-10T18:00:00';
   check('v137: a bad date is refused; a new item from the Hub still goes by its words', r.status === 'rejected' && r4.status === 'applied'
     && await page.evaluate(() => findWeekItem('h-c4').work === false && !findWeekItem('h-c4').carriedFrom));
   await page.evaluate(() => { for (const id of ['h-old1', 'h-old2', 'h-old3', 'h-c1', 'h-c4']) weekDelete(id); saveState(); });
+
+  // 10c. v138 (Dec 14: four things typed in one line became one item)
+  const parts = await page.evaluate(() => [
+    weekSplitText('List all my bats, work 25 hours on BSI, get my Roblox channel and game going, figure out a plan with Jake on trading.'),
+    weekSplitText('Save $1,000\nCall mom; and text Jake'), weekSplitText(' , ; \n'), weekSplitText('One thing')]);
+  check('v138: a typed line splits at commas, new lines and semicolons; "1,000" stays whole; each starts with a capital',
+    JSON.stringify(parts) === JSON.stringify([['List all my bats', 'Work 25 hours on BSI', 'Get my Roblox channel and game going', 'Figure out a plan with Jake on trading'],
+      ['Save $1,000', 'Call mom', 'Text Jake'], [], ['One thing']]), JSON.stringify(parts));
+  const before = await page.evaluate(() => { openWeekView(); return weekItemsFor(activeWeekKey()).length; });
+  await page.fill('#week-add-input', 'List all my bats, work 25 hours on BSI, get my Roblox channel and game going');
+  await page.click('#week-add-btn');
+  const added = await page.evaluate(() => weekItemsFor(activeWeekKey()).slice(-3).map(i => ({ t: i.text, w: i.work, h: i.target })));
+  check('v138: the week page adds them as separate items; only BSI is work, and only it has hours',
+    JSON.stringify(added) === JSON.stringify([{ t: 'List all my bats', w: false, h: null }, { t: 'Work 25 hours on BSI', w: true, h: 25 }, { t: 'Get my Roblox channel and game going', w: false, h: null }])
+    && await page.evaluate(n => weekItemsFor(activeWeekKey()).length === n + 3, before), JSON.stringify(added));
+  check('v138: the box says commas make separate items, and takes a long line', await page.evaluate(() => {
+    const el = document.getElementById('week-add-input'); return /commas make separate items/.test(el.placeholder) && el.maxLength >= 1200; }));
+  await page.evaluate(() => { for (const it of weekItemsFor(activeWeekKey()).slice(-3)) weekDelete(it.id); saveState(); closeWeekView(); });
 
   // 10. Edges
   check('a number of hours over a week\'s worth isn\'t hours', await page.evaluate(() => weekParse('200 hours of reading').target === null));

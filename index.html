@@ -916,7 +916,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v137';
+const APP_VERSION = 'v138';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -6766,6 +6766,15 @@ function weekToggle(id) {
 const weekOverlay = document.getElementById('week-overlay');
 function openWeekView() { renderWeek(); weekOverlay.classList.add('open'); }
 function closeWeekView() { weekOverlay.classList.remove('open'); }
+// v138 (Dec 14: four items typed as one line became one item, "25 hours" and all): a line is split into items at
+// new lines, semicolons and commas, the way the box's own example is written. "1,000" stays whole (no space after the
+// comma) and a leading "and" is dropped. Each item starts with a capital, like the rest of the list.
+function weekSplitText(text) {
+  return String(text || '').split(/\n|;|,(?=\s)/)
+    .map(x => x.trim().replace(/^(and|then|also)\s+/i, '').replace(/[.\s]+$/, '').trim())
+    .filter(Boolean).slice(0, 30)
+    .map(x => (x[0].toUpperCase() + x.slice(1)).slice(0, WEEK_TEXT_MAX));
+}
 function weekAdd(text, work, key) {
   const t = String(text || '').trim().slice(0, WEEK_TEXT_MAX);
   if (!t) return null;
@@ -6812,7 +6821,7 @@ function renderWeek() {
       <div class="week-head">${escapeHtml(head)}</div>
       ${rows || '<div class="week-empty">Nothing on the list yet.</div>'}
       <div class="week-add">
-        <input type="text" id="week-add-input" maxlength="${WEEK_TEXT_MAX}" placeholder="Add: List 5 bats, 10 hours of study time, Complete BSI weekly goals">
+        <input type="text" id="week-add-input" maxlength="${WEEK_TEXT_MAX * 4}" placeholder="Add: List 5 bats, 10 hours of study time, Complete BSI weekly goals (commas make separate items)">
         <button type="button" class="btn btn-primary" id="week-add-btn">Add</button>
       </div>
       <div class="review-note">Hours count from the time you log and your focus sessions. A goal's week follows that goal. Work items are marked from their words (tap Work to change one). The goal bot puts open items on your days and moves what didn't happen.</div>
@@ -6828,7 +6837,13 @@ function renderWeek() {
       <div class="review-note">Checking that habit off counts only on a day you also check off a work item from this list (or log time toward one). Until then it waits. A week with no work items leaves it as it was.</div>
     </div>`;
   const input = document.getElementById('week-add-input');
-  const add = () => { if (weekAdd(input.value, null)) { input.value = ''; saveState(); render(); renderWeek(); } };
+  const add = () => {
+    const parts = weekSplitText(input.value);
+    if (!parts.length) return;
+    for (const t of parts) weekAdd(t, null);
+    input.value = ''; saveState(); render(); renderWeek();
+    if (parts.length > 1) toast(`Added ${parts.length} items`);
+  };
   document.getElementById('week-add-btn').addEventListener('click', add);
   input.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
   body.querySelectorAll('[data-week-act]').forEach(el => el.addEventListener('click', () => {
@@ -6873,7 +6888,7 @@ function weekReviewHtml(night) {
       ${carryRows ? `<div class="week-card-label">Still open from this week</div>${carryRows}` : ''}
       ${savedRows || addRows ? `<div class="week-card-label">Next week</div>${savedRows}${addRows}` : ''}
       <div class="week-add">
-        <input type="text" id="review-week-input" maxlength="${WEEK_TEXT_MAX}" placeholder="List 5 bats, 10 hours of study time, Complete BSI weekly goals">
+        <input type="text" id="review-week-input" maxlength="${WEEK_TEXT_MAX * 4}" placeholder="List 5 bats, 10 hours of study time, Complete BSI weekly goals">
         <button type="button" class="btn" id="review-week-add">Add</button>
       </div>
       <div class="review-note">Saved with the review. Hours count from the time you log; a goal's week follows that goal. Work items are marked from their words (tap Work to change one): the Work habit counts only on a day you check one off.</div>
@@ -6885,7 +6900,12 @@ function weekReviewWire(night) {
   const draft = reviewDraft.week;
   const redraw = () => { const ae = document.activeElement; sec.outerHTML = weekReviewHtml(night); weekReviewWire(night); if (ae && ae.id === 'review-week-input') document.getElementById('review-week-input').focus(); };
   const input = document.getElementById('review-week-input');
-  const add = () => { const t = input.value.trim().slice(0, WEEK_TEXT_MAX); if (!t) return; draft.add.push({ text: t, work: weekLooksWork(t, weekParse(t).cat) }); input.value = ''; redraw(); };
+  const add = () => {
+    const parts = weekSplitText(input.value);
+    if (!parts.length) return;
+    for (const t of parts) draft.add.push({ text: t, work: weekLooksWork(t, weekParse(t).cat) });
+    input.value = ''; redraw();
+  };
   document.getElementById('review-week-add').addEventListener('click', add);
   input.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
   sec.querySelectorAll('[data-wr-act]').forEach(el => el.addEventListener('click', () => {
