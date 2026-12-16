@@ -1739,7 +1739,7 @@ async function sendText(raw, fromComposer, answering) {
     } else {
       await insertRow({ role: 'user', body: pre + text });
     }
-    if (ans) answeredHere(ans.id);
+    if (ans) { answeredHere(ans.id); saveAnswerHere(ans.id, text); }
     if (fromComposer) { inputEl.value = ''; onInput(); }
     if (text === '/new') showEarlier = false;   // the new conversation starts on a clean screen
     noteSuccess();
@@ -1906,6 +1906,18 @@ function setReply(item) {
 }
 async function patchWaiting(id, body) {
   await hubFetch(`/waiting?id=eq.${Number(id)}&status=eq.open`, { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify(body) });
+}
+// Dec 16, Jase: "I already answered all of these and they continue poppping up. Consider making a way to store each
+// answered question for all bots to look at before asking a dup question like a question bank almost." His answer is
+// saved on the item as he sends it: it counts even while his PC is off, and every bot sees his words in the question
+// bank before asking (agentkit/waiting.py). Before sql/dec16_question_bank.sql is run, the item still closes.
+async function saveAnswerHere(id, text) {
+  const at = new Date().toISOString();
+  try { await patchWaiting(id, { status: 'answered', resolved_at: at, answer: String(text || '').slice(0, 500) }); }
+  catch (e) {
+    if (e && e.status === 401) return;
+    try { await patchWaiting(id, { status: 'answered', resolved_at: at }); } catch (e2) { /* the PC closes it when it reads the message */ }
+  }
 }
 async function tapWaiting(id, i) {
   const w = waitItems.find(x => Number(x.id) === id);

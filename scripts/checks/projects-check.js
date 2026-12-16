@@ -63,35 +63,30 @@ const check = (name, ok, extra) => { if (ok) { pass++; console.log('PASS ' + nam
   const sofar = await page.evaluate(() => { upView = 'day'; return upSoFarHtml(todayDate(), Date.now()); });
   check('the day\'s summary splits Business by project', /Business 4h 30m<small class="up-legend-proj">: AgendaAI 2h, Roblox game 1h 30m, BSI 1h<\/small>/.test(sofar), sofar.replace(/\s+/g, ' ').slice(0, 600));
 
-  // 3. The words sheet picks the project from his words, and its category
+  // 3. v140 (Dec 16, "also remove the auto topic picker completely now that AI puts it into a category"): the words
+  // sheet no longer picks a project or category from his words; the sorter on his PC files them
   const sheet = await page.evaluate(() => {
     openGapSheet({ mode: 'gap', gap: { date: todayDate(), start: Date.now() - 30 * 60000, end: Date.now() - 60000 }, n: 1 });
     const ta = document.getElementById('gap-note');
     ta.value = 'Fixed the planner sync bug';
     ta.dispatchEvent(new Event('input', { bubbles: true }));
-    const line = (document.querySelector('.gap-project') || {}).textContent || '';
-    const cat = gapState.cat;
-    return { line: line.replace(/\s+/g, ' ').trim(), cat };
+    return { line: !!document.querySelector('.gap-project'), cat: gapState.cat };
   });
-  check('as he types, the sheet shows the project his words name and brings its category', sheet.line === 'Project: AgendaAI from your words' && sheet.cat === 'business', JSON.stringify(sheet));
+  check('as he types, the sheet shows no project and picks no category', sheet.line === false && sheet.cat === null, JSON.stringify(sheet));
   await page.click('[data-gap-act="save"]');
-  const saved = await page.evaluate(() => { const e = state.timeLog[state.timeLog.length - 1]; return { note: e.note, project: e.project, cat: e.cat }; });
-  check('saving files it under that project', saved.project === 'p-agenda' && saved.cat === 'business', JSON.stringify(saved));
+  const saved = await page.evaluate(() => { const e = state.timeLog[state.timeLog.length - 1]; return { note: e.note, project: e.project || null, cat: e.cat, from: e.catFrom }; });
+  check('saving keeps his words for the sorter: no project yet, Other until it picks', saved.project === null && saved.cat === 'other' && saved.from === 'words', JSON.stringify(saved));
   const edited = await page.evaluate(() => {
+    const was = state.timeLog.find(x => x.id === 't4').cat;
     openGapSheet({ mode: 'edit', entryId: 't4' });
     const ta = document.getElementById('gap-note');
     ta.value = 'BSI calls, then chess';
     ta.dispatchEvent(new Event('input', { bubbles: true }));
     document.querySelector('[data-gap-act="save"]').click();
-    const a = state.timeLog.find(e => e.id === 't4').project;
-    openGapSheet({ mode: 'edit', entryId: 't4' });
-    const ta2 = document.getElementById('gap-note');
-    ta2.value = 'Just resting';
-    ta2.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('[data-gap-act="save"]').click();
-    return { a, b: state.timeLog.find(e => e.id === 't4').project || null };
+    const e = state.timeLog.find(x => x.id === 't4');
+    return { project: e.project || null, cat: e.cat, was, from: e.catFrom || null };
   });
-  check('changing an entry\'s words changes its project, or takes it out when they name none', edited.a === 'p-bsi' && edited.b === null, JSON.stringify(edited));
+  check('changing an entry\'s words takes its project out for the sorter to refile, and keeps the category he gave it', edited.project === null && edited.cat === edited.was && edited.from === null, JSON.stringify(edited));
   check('a removed project never shows, even if a copy of it is still around', await page.evaluate(() => {
     state.timeProjects.push({ id: 'p-ghost', label: 'Ghost', cat: 'business', words: [] });
     state.meta.tombstones['timeProjects:p-ghost'] = new Date().toISOString();
@@ -112,7 +107,8 @@ const check = (name, ok, extra) => { if (ok) { pass++; console.log('PASS ' + nam
     return { a: a.label, b: b.label };
   });
   check('an hours item that names a project counts that project (and a focus session that names it)', hours.a === '1.5 of 25 h BSI', JSON.stringify(hours));
-  check('an hours item for the whole category still counts all of it', /^5\.\d of 10 h Business$/.test(hours.b) || hours.b === '5 of 10 h Business', JSON.stringify(hours));
+  // v140: the half hour saved above from his words alone waits for the sorter, so it isn't Business yet
+  check('an hours item for the whole category still counts all of it', hours.b === '4.5 of 10 h Business', JSON.stringify(hours));
 
   // 5. Changing and removing
   r = await apply({ op_id: 'e1', op: 'edit_time_project', payload: { project_id: 'p-roblox', set: { label: 'Roblox', words: ['roblox', 'my channel'] } } });

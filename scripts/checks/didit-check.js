@@ -49,7 +49,7 @@ const PLAN = ' (Plan: Calc test 3. Movable.)';
       todos: [...p.querySelectorAll('.gap-todo')].map(b => ({ id: b.dataset.id, on: b.classList.contains('on') })) };
   });
   const entries = () => page.evaluate(() => timeLogLive().map(r => ({ start: new Date(r.start).toTimeString().slice(0, 5), end: new Date(r.end).toTimeString().slice(0, 5),
-    cat: r.cat, note: r.note, todo: r.todo || null, insteadOf: r.insteadOf || null })));
+    cat: r.cat, note: r.note, todo: r.todo || null, insteadOf: r.insteadOf || null, ...(r.catFrom ? { catFrom: r.catFrom } : {}) })));
 
   // 1. Which to-dos get asked
   let q = await queue();
@@ -108,7 +108,7 @@ const PLAN = ' (Plan: Calc test 3. Movable.)';
   await page.click('.gap-save');
   e = (await entries()).filter(x => x.insteadOf === 'study');
   check('his words are logged over its time, linked to the to-do he didn\'t do',
-    e.length === 1 && e[0].start === '15:00' && e[0].end === '16:00' && e[0].cat === 'exercise' && e[0].note === 'went to the gym with Kai', JSON.stringify(e));
+    e.length === 1 && e[0].start === '15:00' && e[0].end === '16:00' && e[0].cat === 'other' && e[0].catFrom === 'words' && e[0].note === 'went to the gym with Kai', JSON.stringify(e));   // v140: the sorter picks its category
   check('it stays on his list, open (not done, not skipped)', await page.evaluate(() =>
     !state.completions.some(c => c.ref_id === 'study') && groupUpcoming().today.some(i => i.id === 'study')));
   check('every to-do answered, nothing left to ask', (await queue()).length === 0, JSON.stringify(await queue()));
@@ -211,8 +211,8 @@ const PLAN = ' (Plan: Calc test 3. Movable.)';
   await page.click('.gap-todo[data-id="laundry"]');
   s = await panel();
   let note = await page.evaluate(() => document.getElementById('gap-note').value);
-  check('a tap fills in his words with the to-do and picks the category from them', note === 'Laundry' && s.todos.find(t => t.id === 'laundry').on
-    && await page.evaluate(() => gapState.cat === 'routine' && gapState.auto), note);
+  check('a tap fills in his words with the to-do and picks no category (v140: the sorter does)', note === 'Laundry' && s.todos.find(t => t.id === 'laundry').on
+    && await page.evaluate(() => gapState.cat === null), note);
   await page.click('.gap-todo[data-id="evening"]');
   note = await page.evaluate(() => document.getElementById('gap-note').value);
   check('tapping another swaps it (his words were only the last one)', note === 'Review notes for CSCI', note);

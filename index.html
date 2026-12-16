@@ -916,7 +916,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v139';
+const APP_VERSION = 'v140';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -9767,7 +9767,8 @@ function upSegments(date, nowMs = Date.now(), range = null) {
   for (const r of timeLogLive()) {
     const c = timeCat(r.cat);
     const pj = timeEntryProject(r);   // v139: "Business · AgendaAI"
-    const label = [c.label].concat(timeEntryTags(r).map(t => timeCat(t).label)).join(' + ') + (pj ? ' · ' + pj.label : '');   // v128: "Business + Phone"
+    const label = r.catFrom === 'words' ? 'Sorting'   // v140: saved from his words, the sorter hasn't picked its category yet
+      : [c.label].concat(timeEntryTags(r).map(t => timeCat(t).label)).join(' + ') + (pj ? ' · ' + pj.label : '');   // v128: "Business + Phone"
     add(Date.parse(r.start), Date.parse(r.end), { kind: 'entry', label, hoursLabel: c.label, project: pj ? pj.label : null, color: c.color, covers: true, id: r.id,
       sub: r.note || (r.by && r.by !== 'jase' ? 'From the Hub' : '') });
   }
@@ -10091,12 +10092,12 @@ function openGapSheet(opts) {
     const r = timeLogLive().find(x => x.id === opts.entryId);
     if (!r) return;
     gapState = { mode: 'edit', entryId: r.id, gap: { date: upNightDay(Date.parse(r.start)), start: Date.parse(r.start), end: Date.parse(r.end) },
-      cat: r.cat, tags: timeEntryTags(r), auto: false, note: r.note || '', splitAt: null, n: 0,
+      cat: r.cat, tags: timeEntryTags(r), picked: false, note: r.note || '', splitAt: null, n: 0,
       todo: typeof r.todo === 'string' ? r.todo : null };
   } else {
     // A gap still going on when the sheet opens runs to whenever he answers ("6:15 PM to now").
     const live = opts.gap.end >= Date.now() - 60 * 1000;
-    gapState = { mode: 'gap', gap: Object.assign({}, opts.gap, { live }), cat: null, tags: [], auto: false, note: '', splitAt: null,
+    gapState = { mode: 'gap', gap: Object.assign({}, opts.gap, { live }), cat: null, tags: [], picked: false, note: '', splitAt: null,
       n: opts.n || upAskQueue().length, todo: null };
   }
   renderGapSheet();
@@ -10136,7 +10137,7 @@ function openInstead(it, fromQueue) {
   }
   const a = pieces[0][0], b = pieces[pieces.length - 1][1];
   gapState = { mode: 'instead', item: it.id, title: String(it.title || ''), pieces, gap: { date: upNightDay(a), start: a, end: b },
-    cat: null, tags: [], auto: false, note: '', splitAt: null, n: 0, todo: null };
+    cat: null, tags: [], picked: false, note: '', splitAt: null, n: 0, todo: null };
   renderGapSheet();
   sheet.classList.add('open');
   const note = document.getElementById('gap-note');
@@ -10222,11 +10223,7 @@ function upPickTodo(id) {
   const t = String(it.title || '').trim(), cur = String(gapState.note || '').trim();
   if (!cur || cur === gapState.todoText) gapState.note = t.slice(0, TIME_NOTE_MAX);
   else if (!cur.toLowerCase().includes(t.toLowerCase())) gapState.note = (cur + ', ' + t).slice(0, TIME_NOTE_MAX);
-  gapState.todoText = t;
-  if (!gapState.cat || gapState.auto) {
-    const c = timeCatFromWords(gapState.note) || itemTimeCat(it);
-    gapState.cat = c; gapState.auto = !!c; gapState.tags = [];
-  }
+  gapState.todoText = t;   // v140: no category from it; with none picked, the sorter picks one from his words
 }
 function renderGapSheet() {
   const panel = document.getElementById('gap-panel');
@@ -10268,22 +10265,22 @@ function renderGapSheet() {
 // v128: the categories he has picked, in order (the first counts the hours), and the chips that show them
 function upGapChosen() { return gapState && gapState.cat ? [gapState.cat].concat(gapState.tags || []) : []; }
 function upGapCanSave() { return !!(gapState && (gapState.cat || String(gapState.note || '').trim())); }
+// v140 (Dec 16, Jase: "also remove the auto topic picker completely now that AI puts it into a category"): nothing is
+// picked from his words as he types. With no category picked, his words are saved as they are and the sorter on his PC
+// (agentkit/projects.py) picks the category and the project. One he picks himself is his and stays.
 function upGapCatsHtml() {
   const chosen = upGapChosen();
-  const head = gapState.cat && gapState.auto ? 'Picked from your words. Tap another to change it.'
-    : 'Pick one or more. The first one counts the hours.';
-  const proj = timeProjectFromWords(gapState.note);
+  const head = 'Pick one or more if you want (the first counts the hours). Otherwise your words get sorted for you.';
   return `<div class="gap-cats-head">${head}</div>
-    ${proj ? `<div class="gap-project">Project: <b>${escapeHtml(proj.label)}</b> <span>from your words</span></div>` : ''}
     <div class="gap-cats">${timeCatsAll().filter(c => c.id !== 'unknown').map(c => { const i = chosen.indexOf(c.id); return `
-      <button type="button" class="gap-cat${i === 0 ? ' on' : i > 0 ? ' on tag' : ''}${i === 0 && gapState.auto ? ' auto' : ''}" style="--c:${c.color}" data-gap-act="cat" data-cat="${escapeHtml(c.id)}" aria-pressed="${i >= 0}">
+      <button type="button" class="gap-cat${i === 0 ? ' on' : i > 0 ? ' on tag' : ''}" style="--c:${c.color}" data-gap-act="cat" data-cat="${escapeHtml(c.id)}" aria-pressed="${i >= 0}">
         <i></i><span>${escapeHtml(c.label)}</span>${i > 0 ? '<b class="gap-also">also</b>' : ''}</button>`; }).join('')}</div>`;
 }
-// A tap: replaces a guess from his words; otherwise the first tap counts the hours and more taps add the others.
-// Tapping the first one again takes it off, and the next one counts the hours.
+// A tap: the first counts the hours and more taps add the others. Tapping the first one again takes it off, and the
+// next one counts the hours. A tap makes the category his (v140): the sorter never changes it.
 function upPickCat(id) {
   const tags = (gapState.tags || []).slice();
-  if (gapState.auto) { gapState.auto = false; if (gapState.cat !== id) { gapState.cat = id; gapState.tags = []; } return; }
+  gapState.picked = true;
   if (!gapState.cat) { gapState.cat = id; return; }
   if (gapState.cat === id) { gapState.cat = tags.shift() || null; gapState.tags = tags; return; }
   const i = tags.indexOf(id);
@@ -10296,17 +10293,22 @@ function upCleanTags(cat, tags) {
   for (const t of asArray(tags)) if (ids.includes(t) && t !== cat && t !== 'unknown' && !out.includes(t)) out.push(t);
   return out.slice(0, TIME_TAGS_MAX);
 }
-function upSaveTime(cat, note, guessId, tags) {
+// v140: words: saved from his words with no category picked (Other until the sorter picks one, catFrom 'words').
+function upSaveTime(cat, note, guessId, tags, words) {
   if (!gapState || !timeCatIds().includes(cat)) return;
   if (!Array.isArray(state.timeLog)) state.timeLog = [];
   const clean = String(note || '').trim().slice(0, TIME_NOTE_MAX);
   const tg = upCleanTags(cat, tags);
   const todo = cat !== 'unknown' && gapState.todo && state.items.some(x => x && x.id === gapState.todo) ? gapState.todo : null;
-  const pj = cat !== 'unknown' ? timeProjectFromWords(clean) : null;   // v139: the project his words name, if any
+  const sorted = !!words && cat !== 'unknown';   // the sorter picks its category and project from his words
   if (gapState.mode === 'edit') {
     const r = state.timeLog.find(x => x && x.id === gapState.entryId);
     if (r) {
-      if (pj) r.project = pj.id; else if (r.note !== clean) delete r.project;   // new words, new project (the sorter rereads them)
+      if (r.note !== clean) delete r.project;   // new words, new project (the sorter rereads them)
+      // his tap makes it his; new words on one the sorter picked go back to the sorter; otherwise as it was
+      if (sorted) r.catFrom = 'words';
+      else if (gapState.picked) delete r.catFrom;
+      else if (r.catFrom && r.note !== clean) r.catFrom = 'words';
       r.cat = cat; r.note = clean; if (tg.length) r.tags = tg; else delete r.tags;
       if (todo) r.todo = todo; else delete r.todo;
       r.updatedAt = nowIso();
@@ -10316,7 +10318,7 @@ function upSaveTime(cat, note, guessId, tags) {
       const rec = { id: uuid(), start: new Date(a).toISOString(), end: new Date(b).toISOString(), cat, note: clean, by: 'jase',
         insteadOf: gapState.item, createdAt: nowIso() };
       if (tg.length) rec.tags = tg;
-      if (pj) rec.project = pj.id;
+      if (sorted) rec.catFrom = 'words';
       if (todo) rec.todo = todo;
       state.timeLog.push(rec);
     }
@@ -10324,7 +10326,7 @@ function upSaveTime(cat, note, guessId, tags) {
     const g = gapState.gap, end = gapState.splitAt || (g.live ? Math.max(g.end, Date.now()) : g.end);
     const rec = { id: uuid(), start: new Date(g.start).toISOString(), end: new Date(end).toISOString(), cat, note: clean, by: 'jase', createdAt: nowIso() };
     if (tg.length) rec.tags = tg;
-    if (pj) rec.project = pj.id;
+    if (sorted) rec.catFrom = 'words';
     if (guessId) rec.guess = String(guessId);
     if (todo) rec.todo = todo;
     state.timeLog.push(rec);
@@ -10354,8 +10356,8 @@ function gapSheetClick(e) {
   if (act === 'todo') { upPickTodo(el.dataset.id); renderGapSheet(); return; }
   if (act === 'cat') { upPickCat(el.dataset.cat); upGapRefresh(); }
   else if (act === 'save') {
-    // His words alone are enough: the category comes from them, or Other
-    if (upGapCanSave()) upSaveTime(gapState.cat || timeCatFromWords(gapState.note) || 'other', gapState.note, null, gapState.tags);
+    // His words alone are enough: with no category picked, the sorter picks it from them (v140)
+    if (upGapCanSave()) upSaveTime(gapState.cat || 'other', gapState.note, null, gapState.tags, !gapState.cat);
   }
   else if (act === 'guess') { const gs = _timeGuesses.find(x => String(x.id) === el.dataset.id); if (gs) upSaveTime(gs.cat, gs.note || gapState.note, gs.id); }
   else if (act === 'unknown') upSaveTime('unknown', gapState.note);
@@ -10363,18 +10365,10 @@ function gapSheetClick(e) {
   else if (act === 'cancel') closeGapSheet(false);
   else if (act === 'delete') upDeleteTime();
 }
-// v128: as he types, the category follows his words until he picks one himself (only the chips redraw, so the
-// cursor stays where it is)
+// As he types, only Save redraws (v140: nothing is picked from his words), so the cursor stays where it is
 function gapSheetInput(e) {
   if (e.target.id !== 'gap-note' || !gapState) return;
   gapState.note = e.target.value;
-  if (!gapState.cat || gapState.auto) {
-    const pj = timeProjectFromWords(gapState.note);   // v139: a project his words name brings its category
-    const g = timeCatFromWords(gapState.note) || (pj && timeCatIds().includes(pj.cat) ? pj.cat : null);
-    gapState.cat = g;
-    gapState.auto = !!g;
-    gapState.tags = [];
-  }
   upGapRefresh();
 }
 // Only the chips and Save redraw, so the text box (and where his cursor is) stays as it is
@@ -13988,15 +13982,30 @@ function applyInboxRow(row) {
 
   // ---- v139 (Dec 14): projects from the PC's project sorter and the Hub ----
   const projWords = v => Array.isArray(v) ? [...new Set(v.map(w => inboxText(w, TIME_PROJECT_LABEL_MAX)).filter(w => w && w.length >= 2))].slice(0, TIME_PROJECT_WORDS_MAX) : null;
-  const setEntries = (list, pid) => {   // [{entry_id, project_id}] or ids with one project; returns how many changed
+  const setEntries = (list, pid) => {   // [{entry_id, project_id, cat?, cat_from?}] or ids with one project; returns how many changed
     let n = 0;
     for (const x of list) {
       const id = typeof x === 'string' ? x : x && x.entry_id;
       const to = typeof x === 'string' ? pid : x && x.project_id;
       const r = asArray(state.timeLog).find(e => e && e.id === id);
       if (!r || isTombstoned(tomb, 'timeLog', r)) continue;
-      if ((r.project || null) === (to || null)) continue;
-      if (to) r.project = to; else delete r.project;
+      let changed = false;
+      if ((r.project || null) !== (to || null)) {
+        if (to) r.project = to; else delete r.project;
+        changed = true;
+      }
+      // v140: the sorter's category, only while it's the sorter's to pick (saved from his words, or picked by it before);
+      // one he picked himself is never changed. An Undo puts it back as waiting (cat_from 'words').
+      const cat = typeof x === 'object' && x ? x.cat : null;
+      if (typeof cat === 'string' && cat !== 'unknown' && timeCatIds().includes(cat) && (r.catFrom === 'words' || r.catFrom === 'sorter')) {
+        const from = x.cat_from === 'words' ? 'words' : 'sorter';
+        if (r.cat !== cat || r.catFrom !== from) {
+          r.cat = cat; r.catFrom = from;
+          if (Array.isArray(r.tags)) { r.tags = r.tags.filter(t => t !== cat); if (!r.tags.length) delete r.tags; }
+          changed = true;
+        }
+      }
+      if (!changed) continue;
       r.updatedAt = nowIso();
       n++;
     }
@@ -14056,6 +14065,7 @@ function applyInboxRow(row) {
     for (const x of list) {
       if (!x || typeof x.entry_id !== 'string') return reject('entries: {entry_id, project_id}');
       if (x.project_id != null && !timeProject(x.project_id)) return reject('project not found');
+      if (x.cat != null && typeof x.cat !== 'string') return reject('cat must be a category id');
     }
     const n = setEntries(list);
     return n ? done(null, true) : done('already so');

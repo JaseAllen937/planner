@@ -2,6 +2,8 @@
 // than one category, "allow it to suggest either new categories or picking multiple at once"): the "What were you
 // doing?" sheet leads with his words, the category follows them until he picks one, a stretch can carry more than one
 // category (the first counts the hours), and he can have his own categories, added from the Hub.
+// v140 (Dec 16, Jase: "also remove the auto topic picker completely now that AI puts it into a category"): the
+// category no longer follows his words. With none picked, his words save for the sorter on his PC to pick it.
 // Run: node scripts/checks/words-first-check.js http://127.0.0.1:8790/index.html
 const { chromium } = require('playwright');
 const APP = process.argv[2] || 'http://127.0.0.1:8790/index.html';
@@ -35,7 +37,7 @@ const NOW = '2026-12-03T19:30:00';
       tag: document.getElementById('gap-note').tagName };
   });
   const type = async (text) => { await page.fill('#gap-note', ''); await page.type('#gap-note', text, { delay: 0 }); };
-  const last = () => page.evaluate(() => { const r = state.timeLog[state.timeLog.length - 1]; return r && { cat: r.cat, tags: r.tags || null, note: r.note }; });
+  const last = () => page.evaluate(() => { const r = state.timeLog[state.timeLog.length - 1]; return r && { cat: r.cat, tags: r.tags || null, note: r.note, catFrom: r.catFrom || null }; });
 
   // 1. Words first
   await openGap(gap(16, 0, 17, 0));
@@ -47,43 +49,43 @@ const NOW = '2026-12-03T19:30:00';
   check('the text box has the cursor when the sheet opens', s.focused === 'gap-note', s.focused);
   check('with nothing said and nothing picked, Save waits', s.save === true && /Say what/.test(s.saveText), s.saveText);
 
-  // 2. The category follows his words until he picks one
+  // 2. v140: typing never picks a category; his tap does
   await type('called Vincent about the pilot');
   s = await sheet();
-  check('typing picks the category from his words (Business) and says so', s.auto && s.on[0] === 'business' && /from your words/.test(s.head) && s.save === false, JSON.stringify(s));
+  check('typing picks nothing (v140), says his words get sorted, and he can save', !s.auto && s.on.length === 0 && /get sorted for you/.test(s.head) && s.save === false, JSON.stringify(s));
   await type('scrolling tiktok before bed');
   s = await sheet();
-  check('the guess follows what he types', s.auto && s.on[0] === 'phone', JSON.stringify(s));
+  check('still nothing picked as he types more', s.on.length === 0, JSON.stringify(s));
   await page.click('.gap-cat[data-cat="rest"]');
   s = await sheet();
-  check('his tap replaces the guess, and it stays his pick', !s.auto && s.on.length === 1 && s.on[0] === 'rest', JSON.stringify(s));
+  check('his tap picks it', !s.auto && s.on.length === 1 && s.on[0] === 'rest', JSON.stringify(s));
   await page.type('#gap-note', ' youtube', { delay: 0 });
   s = await sheet();
   check('once he picks, typing more never changes his pick', !s.auto && s.on[0] === 'rest', JSON.stringify(s));
   await page.click('.gap-save');
   let r = await last();
-  check('his pick and his words are saved', r && r.cat === 'rest' && r.note === 'scrolling tiktok before bed youtube' && !r.tags, JSON.stringify(r));
+  check('his pick and his words are saved, as his (nothing for the sorter)', r && r.cat === 'rest' && r.note === 'scrolling tiktok before bed youtube' && !r.tags && r.catFrom === null, JSON.stringify(r));
 
   // 3. Words alone are enough
   await openGap(gap(17, 0, 17, 45));
   await type('ate dinner with everyone');
   await page.click('.gap-save');
   r = await last();
-  check('words alone save, under the category his words point to', r && r.cat === 'meals' && r.note === 'ate dinner with everyone', JSON.stringify(r));
+  check('words alone save as they are, for the sorter to pick the category (v140)', r && r.cat === 'other' && r.catFrom === 'words' && r.note === 'ate dinner with everyone', JSON.stringify(r));
   await openGap(gap(17, 45, 18, 15));
   await type('sorted out the garage thing');
   s = await sheet();
   check('words that point nowhere still let him save', s.save === false && s.on.length === 0, JSON.stringify(s));
   await page.click('.gap-save');
   r = await last();
-  check('and they save as Other with his words kept', r && r.cat === 'other' && r.note === 'sorted out the garage thing', JSON.stringify(r));
+  check('and they save with his words kept, waiting for the sorter', r && r.cat === 'other' && r.catFrom === 'words' && r.note === 'sorted out the garage thing', JSON.stringify(r));
 
   // 4. More than one category; the first counts the hours
   await openGap(gap(18, 15, 19, 15));
   await page.click('.gap-cat[data-cat="business"]');
   await page.click('.gap-cat[data-cat="phone"]');
   s = await sheet();
-  check('a second tap adds it as "also"; the first stays the one that counts', s.on[0] === 'business' && JSON.stringify(s.also) === '["phone"]' && /first one counts the hours/.test(s.head), JSON.stringify(s));
+  check('a second tap adds it as "also"; the first stays the one that counts', s.on[0] === 'business' && JSON.stringify(s.also) === '["phone"]' && /first counts the hours/.test(s.head), JSON.stringify(s));
   await page.click('.gap-cat[data-cat="friends"]');
   await page.click('.gap-cat[data-cat="family"]');
   await page.click('.gap-cat[data-cat="meals"]');
@@ -122,7 +124,7 @@ const NOW = '2026-12-03T19:30:00';
   await page.evaluate(() => document.getElementById('gap-note').dispatchEvent(new Event('input', { bubbles: true })));
   await page.click('.gap-save');
   r = await last();
-  check('a 450-character answer is kept whole', r && r.note === long.trim() && r.cat === 'school', `${r && r.note.length} ${r && r.cat}`);
+  check('a 450-character answer is kept whole', r && r.note === long.trim() && r.catFrom === 'words', `${r && r.note.length} ${r && r.cat}`);
 
   // 6. From the Hub: tags on logged time, his own categories
   const apply = (row) => page.evaluate(row => applyInboxRow(Object.assign({ created_at: new Date().toISOString(), source: 'assistant' }, row)), row);
@@ -141,7 +143,8 @@ const NOW = '2026-12-03T19:30:00';
   check('a category he OKs in the Hub shows up as a choice, before Other', res.status === 'applied' && chips.includes('c-content-creation') && chips.indexOf('c-content-creation') < chips.indexOf('other'), JSON.stringify(chips));
   await type('edited the content for tiktok');
   s = await sheet();
-  check('his own category is picked from his words too', s.auto && s.on[0] === 'c-content-creation', JSON.stringify(s));
+  check('his own category isn\'t picked from his words either (v140)', s.on.length === 0, JSON.stringify(s));
+  await page.click('.gap-cat[data-cat="c-content-creation"]');
   await page.click('.gap-save');
   r = await last();
   check('time saves under his own category', r && r.cat === 'c-content-creation', JSON.stringify(r));
