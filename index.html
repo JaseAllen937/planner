@@ -916,7 +916,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v140';
+const APP_VERSION = 'v141';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -1015,7 +1015,9 @@ const FOCUS_TYPE_SEEDS = [
 const FOCUS_COUNTDOWN_SEED = { id: 'wallstare', label: 'Wall stare', color: 'teal', order: 99, countdownMin: 15 };
 const FOCUS_COUNTDOWN_MAX = 180;
 const FOCUS_TYPE_LABEL_MAX = 14;   // characters (code points), enforced on input and in the guard
-const FOCUS_TYPE_ACTIVE_MAX = 6;   // unarchived types; archived ones do not count
+// v141 (Dec 18): no cap. Jase couldn't add a focus type for his new Pelora project: "raise the cap to infinate. I will
+// delete when needed". The picker wraps, so any number fits.
+const FOCUS_TYPE_ACTIVE_MAX = Infinity;   // unarchived types; archived ones do not count
 
 let state = loadState();
 
@@ -13343,12 +13345,15 @@ const INBOX_V104_OPS = ['edit_item', 'delete_item', 'uncomplete_item', 'uncheck_
   // v134: the week list from the PC
   'add_week_item', 'delete_week_item', 'edit_week_item', 'check_week_item', 'uncheck_week_item', 'place_week_item',
   // v139: projects
-  'add_time_project', 'edit_time_project', 'delete_time_project', 'set_entry_project'];
+  'add_time_project', 'edit_time_project', 'delete_time_project', 'set_entry_project',
+  // v141: focus types from the Hub
+  'add_focus_type', 'archive_focus_type'];
 // v110: rows sent together share created_at, so a new person goes in before the
 // conversation logged with them, and removing a person waits for their
 // conversations to go first (Undo sends both at once).
 const INBOX_RANK = { add_person: 0, delete_person: 2, add_goal: 0, delete_goal: 2, add_week_item: 0, delete_week_item: 2,
-  add_time_project: 0, delete_time_project: 2 };   // v139: a project before the entries that name it   // v133: a goal before its tasks, its tasks before it goes
+  add_time_project: 0, delete_time_project: 2,
+  add_focus_type: 0, archive_focus_type: 0 };   // v141: a focus type before the sessions logged under it   // v139: a project before the entries that name it   // v133: a goal before its tasks, its tasks before it goes
 const INBOX_NAME_MAX = 80, INBOX_ABOUT_MAX = 240, INBOX_RECAP_MAX = 2000, INBOX_NOTE_MAX = 400;
 const INBOX_REVIEW_KEYS = ['q1', 'q2', 'q3', 'q4', 'q5', 'social'];
 const INBOX_REVIEW_MAX = 4000;
@@ -13977,6 +13982,32 @@ function applyInboxRow(row) {
     if (!have || have.hidden) return done('already removed');
     have.hidden = true;
     have.updatedAt = nowIso();
+    return done(null, true);
+  }
+
+  // ---- v141 (Dec 18): focus types from the Hub. "raise the cap to infinate. I will delete when needed" ----
+  if (row.op === 'add_focus_type') {
+    const id = p.type_id;
+    if (typeof id !== 'string' || !id || id.length > 64) return reject('invalid type_id');
+    if (!Array.isArray(state.focusTypes)) state.focusTypes = [];
+    const have = state.focusTypes.find(t => t && t.id === id);
+    if (have && !have.archived) return done('already present');
+    const chk = focusTypeLabelCheck(p.label, id);
+    if (chk.error) return reject(chk.error);
+    const color = Object.prototype.hasOwnProperty.call(FOCUS_TYPE_COLORS, p.color) ? p.color : 'blue';
+    if (have) { have.archived = false; have.label = chk.label; have.color = color; return done(null, true); }
+    state.focusTypes.push({ id, label: chk.label, color, order: state.focusTypes.length, archived: false, createdAt: todayDate() });
+    renumberOrder(state.focusTypes);
+    return done(null, true);
+  }
+  if (row.op === 'archive_focus_type') {
+    const t = asArray(state.focusTypes).find(x => x && x.id === p.type_id);
+    if (!t) return reject('focus type not found');
+    const want = p.archived !== false;
+    if (!!t.archived === want) return done(want ? 'already archived' : 'already on the picker');
+    if (want && focusTypesActive().filter(x => x.id !== t.id).length < 1) return reject('his only active focus type');
+    t.archived = want;
+    if (want && state.focusLastType === t.id) { state.focusLastType = focusTypesActive()[0].id; state.focusLastTypeAt = nowIso(); }
     return done(null, true);
   }
 

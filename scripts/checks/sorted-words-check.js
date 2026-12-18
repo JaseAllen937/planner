@@ -24,9 +24,9 @@ const NOW = '2026-12-16T18:30:00';
   await page.waitForFunction(() => typeof state === 'object' && typeof openGapSheet === 'function');
   await page.clock.pauseAt(new Date('2026-12-16T18:30:30'));
   await page.evaluate(() => document.querySelectorAll('.modal.open').forEach(m => m.classList.remove('open')));
-  check('the app is v140', await page.evaluate(() => APP_VERSION === 'v140'));
+  check('the app is v140 or later', await page.evaluate(() => Number(APP_VERSION.slice(1)) >= 140));
   const sw = await page.evaluate(async () => (await fetch('sw.js')).text());
-  check('the offline copy is v140 too, so phones pick it up', /const VERSION = 'v140'/.test(sw));
+  check('the offline copy matches the app, so phones pick it up', sw.includes(`const VERSION = '${await page.evaluate(() => APP_VERSION)}'`));
 
   const gap = (h1, m1, h2, m2) => ({ date: '2026-12-16', start: new Date(2026, 11, 16, h1, m1).getTime(), end: new Date(2026, 11, 16, h2, m2).getTime() });
   const openGap = (g) => page.evaluate(g => { closeGapSheet(false); openGapSheet({ mode: 'gap', gap: g, n: 1 }); }, g);
