@@ -613,6 +613,17 @@
   </div>
 </div>
 
+<!-- v142 Stats doorway: Day grades (the tracker bot's grade of each day, read-only) -->
+<div class="modal vault-overlay-mode" id="daysstats-overlay" role="dialog" aria-modal="true" aria-label="Day grades">
+  <div class="vault-overlay-panel">
+    <div class="vault-header">
+      <h2 class="vault-title">Day grades</h2>
+      <button type="button" class="btn vault-close-btn" id="daysstats-close-btn" aria-label="Close Day grades">Done</button>
+    </div>
+    <div class="vault-body" id="daysstats-body"></div>
+  </div>
+</div>
+
 <!-- Spaces — full-screen Space view (modelled on the Vault overlay) -->
 <div class="modal space-overlay-mode" id="space-overlay" role="dialog" aria-modal="true" aria-label="Space">
   <div class="space-overlay-panel">
@@ -916,7 +927,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v141';
+const APP_VERSION = 'v142';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -1468,6 +1479,13 @@ function ensureShape(s) {
   if (!Array.isArray(s.weeklyReviews)) s.weeklyReviews = [];
   if (!Array.isArray(s.weekItems)) s.weekItems = [];   // v134: the week list
   if (!Array.isArray(s.timeProjects)) s.timeProjects = [];   // v139: projects under his categories
+  if (!Array.isArray(s.peopleGroups)) s.peopleGroups = [];   // v142: his People groups, groups inside groups
+  if (!Array.isArray(s.dayGrades)) s.dayGrades = [];         // v142: the tracker bot's grade of each day
+  // v142: someone with no groups list yet gets the v129 group and circles as groups (Friends › UNG). Always run,
+  // idempotent: once a person has a list it's never touched again.
+  for (const p of (Array.isArray(s.people) ? s.people : [])) {
+    if (p && p.id && !Array.isArray(p.groups)) p.groups = peopleOldGroupIds(s, p.group, p.circles);
+  }
 
   // ---- v15: People (active relationship memory). Add-only; no seeding. People,
   // contacts (dated conversation events), and threads (open loops per person) are
@@ -1601,6 +1619,8 @@ function seedState() {
     weeklyReviews: [],
     weekItems: [],           // v134: the week list
     timeProjects: [],        // v139: projects the tracking bot makes from his words
+    peopleGroups: [],        // v142: his People groups
+    dayGrades: [],           // v142: the tracker bot's grade of each day
     people: [],
     contacts: [],
     threads: [],
@@ -2375,6 +2395,26 @@ function igetYdayHtml(y) {
   if (flags.length) html += flags.map(f => `<div class="iget-flag"><span>${f}</span></div>`).join('');
   return { html, total };
 }
+// ---- v142 (Dec 19) the day grade. Jase: "I want it to rate each day, not rate like on a scale, but just like rate on
+// like, was it a good day or a bad day, or like how did I do versus like how I wanted to do ... put that in like
+// stats or something where it's very easy to find ... I read it whenever I first wake up". His picks: Good, Mixed or
+// Off with two or three lines, on the morning card, and an optional "What do you want tomorrow to look like?" line in
+// the journal for it to judge against. The tracker bot writes it on the PC once the day is over (agentkit/daygrade.py);
+// the app only shows what it wrote. ----
+const DAY_GRADES = [{ id: 'good', label: 'Good day' }, { id: 'mixed', label: 'Mixed day' }, { id: 'off', label: 'Off day' }];
+const DAY_GRADE_LINES = 3, DAY_GRADE_LINE_MAX = 200;
+function dayGradesLive() {
+  const tomb = (state.meta && state.meta.tombstones) || {};
+  return asArray(state.dayGrades).filter(g => g && typeof g.date === 'string' && DAY_GRADES.some(x => x.id === g.verdict)
+    && Array.isArray(g.lines) && !isTombstoned(tomb, 'dayGrades', g));
+}
+function dayGradeFor(date) { return dayGradesLive().find(g => g.date === date) || null; }
+function dayGradeLabel(v) { const g = DAY_GRADES.find(x => x.id === v); return g ? g.label : ''; }
+function dayGradeHtml(g, head) {
+  return `<section class="dg-card dg-${escapeHtml(g.verdict)}"><div class="dg-head"><span class="dg-chip">${escapeHtml(dayGradeLabel(g.verdict))}</span>`
+    + `<span class="dg-when">${escapeHtml(head)}</span></div>`
+    + g.lines.filter(l => typeof l === 'string' && l.trim()).map(l => `<p class="dg-line">${escapeHtml(l)}</p>`).join('') + '</section>';
+}
 function iGetToCardHtml(card, today) {
   const rows = (Array.isArray(card.items) ? card.items : []).map(x => typeof x === 'string' ? { when: '', what: x } : x)
     .filter(x => x && typeof x.what === 'string' && x.what.trim()).slice(0, IGET_MAX);
@@ -2419,19 +2459,21 @@ async function showIGetTo(force, preview) {
   const sub = document.getElementById('iget-sub'), list = document.getElementById('iget-list'), note = document.getElementById('iget-note');
   const dateEl = document.getElementById('iget-date');
   if (dateEl) dateEl.textContent = parseYmd(today).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+  const grade = dayGradeFor(addDays(today, -1));   // v142: yesterday's grade, first thing
+  const gradeHtml = grade ? dayGradeHtml(grade, 'Yesterday vs what you wanted') : '';
   if (card && typeof card.line === 'string' && card.line.trim()) {
     sub.textContent = card.line;
-    list.innerHTML = iGetToCardHtml(card, today);
+    list.innerHTML = gradeHtml + iGetToCardHtml(card, today);
     note.textContent = typeof card.note === 'string' ? card.note : '';
     note.hidden = !note.textContent.trim();
     if (!preview) markMorningCardSeen(today);
   } else {
     const todos = iGetToTodos(today);
     sub.textContent = 'Not \u201cI have to.\u201d';
-    list.innerHTML = todos.length
+    list.innerHTML = gradeHtml + (todos.length
       ? '<div class="iget-list-head">Today I get to:</div><ul>' + todos.slice(0, IGET_MAX).map(it => `<li>${escapeHtml(it.title)}</li>`).join('')
         + '</ul>' + (todos.length > IGET_MAX ? `<div class="iget-more">and ${todos.length - IGET_MAX} more</div>` : '')
-      : '';
+      : '');
     note.textContent = ''; note.hidden = true;
   }
   document.getElementById('iget-modal').classList.add('open');
@@ -4988,7 +5030,7 @@ function renderCode() {
   const body = document.getElementById('code-body');
   if (!body) return;
   const ae = document.activeElement;
-  if (ae && (ae.id === 'code-journal-text' || ae.id === 'code-journal-reading')) return; // don't clobber the composer
+  if (ae && (ae.id === 'code-journal-text' || ae.id === 'code-journal-reading' || ae.id === 'code-journal-tomorrow')) return; // don't clobber the composer
   if (codeView === 'journal') return renderCodeJournal(body);
   renderCodeMain(body);
 }
@@ -5399,6 +5441,8 @@ function renderCodeJournal(body) {
     <div class="vault-section">
       <div class="vault-section-head"><span class="vault-section-title">Tonight's entry · ${escapeHtml(parseYmd(today).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }))}</span></div>
       <textarea class="code-textarea" id="code-journal-text" placeholder="How did today go? What did you learn?">${escapeHtml(todayEntry.text || '')}</textarea>
+      <label class="code-field-label" for="code-journal-tomorrow">What do you want tomorrow to look like? <span class="people-log-hint">(optional)</span></label>
+      <textarea class="code-textarea code-textarea-short" id="code-journal-tomorrow" maxlength="${JOURNAL_TOMORROW_MAX}" placeholder="Morning gym, 3 hours on BSI, calc review, dinner with the boys">${escapeHtml(todayEntry.tomorrow || '')}</textarea>
       ${readingBlock}
       <div class="type-tabs code-rating" id="code-rating">${CODE_RATINGS.map(r =>
         `<button type="button" data-cact="rate" data-rating="${r.id}" class="${codeJournalRating === r.id ? 'active' : ''}">${escapeHtml(r.label)}</button>`).join('')}</div>
@@ -5413,6 +5457,7 @@ function renderCodeJournal(body) {
             <span class="code-journal-rating rating-${escapeHtml(e.rating || 'none')}">${escapeHtml(codeRatingLabel(e.rating))}</span>
           </div>
           <div class="code-journal-past-text">${escapeHtml(e.text || '')}</div>
+          ${(e.tomorrow || '').trim() ? `<div class="code-journal-past-tomorrow">Wanted the next day: ${escapeHtml(e.tomorrow)}</div>` : ''}
         </div>`).join('') : `<div class="code-empty">Past entries will appear here.</div>`}
       ${c.journal.length ? `<button type="button" class="btn btn-ghost code-journal-seeall" data-cact="see-all-journal">See all entries in Stats → Journal ›</button>` : ''}
     </div>`;
@@ -5623,17 +5668,20 @@ function saveCodeSkillForm() {
 }
 
 // ---- Journal: upsert one entry per date ----
+// v142: plus "What do you want tomorrow to look like?" (optional), which the day grade judges the next day against
+const JOURNAL_TOMORROW_MAX = 600;
 function saveJournalFromComposer() {
   const text = (document.getElementById('code-journal-text').value || '').trim();
   const rating = codeJournalRating || '';
   const readingSummary = (document.getElementById('code-journal-reading')?.value || '').trim();
-  if (!text && !rating && !readingSummary) return;
+  const tomorrow = (document.getElementById('code-journal-tomorrow')?.value || '').trim().slice(0, JOURNAL_TOMORROW_MAX);
+  if (!text && !rating && !readingSummary && !tomorrow) return;
   const c = codeData();
   const today = codeNightDate();
   const e = c.journal.find(x => x.date === today);
   // Empty readingSummary deliberately clears the field — it's the user's to empty.
-  if (e) { e.text = text; e.rating = rating; e.readingSummary = readingSummary; e.at = nowIso(); } // edit, never duplicate
-  else c.journal.push({ id: uuid(), date: today, text, rating, readingSummary, at: nowIso() });
+  if (e) { e.text = text; e.rating = rating; e.readingSummary = readingSummary; e.tomorrow = tomorrow; e.at = nowIso(); } // edit, never duplicate
+  else c.journal.push({ id: uuid(), date: today, text, rating, readingSummary, tomorrow, at: nowIso() });
   saveState();
   render();
   if (codeOverlay.classList.contains('open')) renderCode();
@@ -7278,9 +7326,83 @@ function personImportanceLabel(id) { const g = PERSON_IMPORTANCE.find(x => x.id 
 function personImportanceRank(p) { const i = PERSON_IMPORTANCE.findIndex(x => x.id === p.importance); return i < 0 ? PERSON_IMPORTANCE.length : i; }
 function personCircles(p) { return asArray(p && p.circles).filter(c => typeof c === 'string' && c.trim()); }
 function personLinks(p) { return asArray(p && p.links).filter(l => l && typeof l.to === 'string' && typeof l.as === 'string' && findPerson(l.to)); }
-function personWhere(p) {
-  const g = personGroupLabel(p.group), cs = personCircles(p);
-  return g + (g && cs.length ? ' › ' : '') + cs.join(', ');
+// ---- v142 People groups (Dec 19). Jase: "change the group system in Friends to where you can have nested groups.
+// You can have groups inside of groups", and "they're kind of like stacked vertically on top of each other, and after
+// a very long time it's going to get very like large and wide, which I do not want". His picks: all three views
+// (Folders first, Orbit, and Family as a real tree). Groups are his own, as deep as he wants; someone can be in more
+// than one. The v129 group and circles move over on their own with ids made from their names (pg-friends--ung), so
+// two devices moving over make the same groups and the PC can name them before the app has opened; the old group and
+// circles fields stay where they are, unused. A group whose parent is gone (removed on another device), or two moved
+// inside each other on two devices, sits at the top: nothing is ever hidden. ----
+const PEOPLE_GROUP_LABEL_MAX = 30;
+const PEOPLE_FAMILY_KEY = 'agendaai_people_family_v1';
+let peopleFolder = '';   // the group open in Folders ('' = the top)
+let peopleOrbit = '';    // the group in the middle of Orbit ('' = you)
+let peopleQuery = '';    // the search box
+function peopleSlug(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'x'; }
+function peopleCleanLabel(t) { return String(t || '').replace(/\s+/g, ' ').trim().slice(0, PEOPLE_GROUP_LABEL_MAX); }
+// The v129 group and circles as groups (Friends, or Friends › UNG for each circle), made in s when they aren't there.
+// One he removed stays removed. Returns their ids.
+// It runs while the saved data loads, before the consts below exist, so it keeps its own copies of them.
+function peopleOldGroupIds(s, group, circles) {
+  const OLD = { family: 'Family', friends: 'Friends', school: 'School', work: 'Work' }, MOVED_AT = '2026-12-19T00:00:00.000Z';
+  if (!Array.isArray(s.peopleGroups)) s.peopleGroups = [];
+  const tomb = (s.meta && s.meta.tombstones) || {};
+  const ensure = (id, label, parent) => {
+    const have = s.peopleGroups.find(g => g && g.id === id);
+    if (have) return isTombstoned(tomb, 'peopleGroups', have) ? null : id;
+    if (tomb['peopleGroups:' + id]) return null;
+    s.peopleGroups.push({ id, label, parent: parent || '', createdAt: MOVED_AT });
+    return id;
+  };
+  const topId = Object.prototype.hasOwnProperty.call(OLD, group) ? ensure('pg-' + group, OLD[group], '') : null;
+  const cs = asArray(circles).filter(c => typeof c === 'string' && c.trim()).map(c => c.replace(/\s+/g, ' ').trim().slice(0, 30));
+  const ids = cs.map(c => ensure((topId || 'pg-') + '--' + peopleSlug(c), c, topId || '')).filter(Boolean);
+  return ids.length ? [...new Set(ids)] : (topId ? [topId] : []);
+}
+function peopleGroupsLive() {
+  const tomb = (state.meta && state.meta.tombstones) || {};
+  return asArray(state.peopleGroups).filter(g => g && typeof g.id === 'string' && typeof g.label === 'string' && g.label.trim()
+    && !isTombstoned(tomb, 'peopleGroups', g));
+}
+function findPeopleGroup(id) { return id && typeof id === 'string' ? peopleGroupsLive().find(g => g.id === id) || null : null; }
+function peopleGroupParent(g) {
+  if (!g || !g.parent || !findPeopleGroup(g.parent)) return '';
+  const seen = new Set();
+  for (let cur = findPeopleGroup(g.parent); cur; cur = cur.parent ? findPeopleGroup(cur.parent) : null) {
+    if (cur.id === g.id) return '';   // in a loop from two devices itself: on top
+    if (seen.has(cur.id)) break;      // a loop further up: those go on top, this one stays inside its parent
+    seen.add(cur.id);
+  }
+  return g.parent;
+}
+function peopleGroupKids(parent) {
+  return peopleGroupsLive().filter(g => peopleGroupParent(g) === (parent || '')).sort((a, b) => a.label.localeCompare(b.label));
+}
+function peopleGroupPath(id) {
+  const out = [], seen = new Set();
+  for (let g = findPeopleGroup(id); g && !seen.has(g.id); g = findPeopleGroup(peopleGroupParent(g))) { out.unshift(g); seen.add(g.id); }
+  return out;
+}
+function peopleGroupPathText(id) { return peopleGroupPath(id).map(g => g.label).join(' › '); }
+function peopleGroupSubtree(id) {
+  const ids = new Set([id]), all = peopleGroupsLive();
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const g of all) if (!ids.has(g.id) && ids.has(peopleGroupParent(g))) { ids.add(g.id); grew = true; }
+  }
+  return ids;
+}
+function personGroupIds(p) { return asArray(p && p.groups).filter(id => typeof id === 'string' && findPeopleGroup(id)); }
+function peopleInGroup(id, deep) {
+  const set = deep ? peopleGroupSubtree(id) : new Set([id]);
+  return peopleList().filter(p => personGroupIds(p).some(g => set.has(g)));
+}
+function personWhere(p) { return personGroupIds(p).map(peopleGroupPathText).join('; '); }
+// The Family group: the top-level group called Family (the one moved over from v129, or one he made)
+function peopleFamilyGroup() {
+  return findPeopleGroup('pg-family') && !peopleGroupParent(findPeopleGroup('pg-family')) ? findPeopleGroup('pg-family')
+    : peopleGroupKids('').find(g => g.label.toLowerCase() === 'family') || null;
 }
 function personBirthdayText(b) {
   const m = PERSON_BDAY.exec(String(b || ''));
@@ -7323,6 +7445,15 @@ function personProfileFrom(src, selfId) {
     if (cs.length > PERSON_MAX.circles) return { err: 'too many circles' };
     set.circles = cs;
   }
+  if (src.groups !== undefined) {   // v142: the ids of his groups they're in (any depth, as many as he wants)
+    if (!Array.isArray(src.groups)) return { err: 'groups must be a list' };
+    const gs = [];
+    for (const id of src.groups) {
+      if (typeof id !== 'string' || !findPeopleGroup(id)) return { err: 'invalid groups' };
+      if (!gs.includes(id)) gs.push(id);
+    }
+    set.groups = gs;
+  }
   if (src.links !== undefined) {
     if (!Array.isArray(src.links)) return { err: 'links must be a list' };
     const ls = [];
@@ -7337,7 +7468,14 @@ function personProfileFrom(src, selfId) {
   }
   return { set };
 }
-const PERSON_PROFILE_KEYS = ['group', 'circles', 'relationship', 'role', 'importance', 'met', 'birthday', 'links'];
+// v142: a group or circles from an older PC (or a v129 Undo) join his groups as Friends › UNG; they never take
+// anyone out of a group he put them in.
+function personOldGroupsToGroups(person, set) {
+  if (set.groups !== undefined || (set.group === undefined && set.circles === undefined)) return;
+  const add = peopleOldGroupIds(state, set.group !== undefined ? set.group : person.group, set.circles !== undefined ? set.circles : person.circles);
+  set.groups = [...new Set(personGroupIds(person).concat(add))];
+}
+const PERSON_PROFILE_KEYS = ['group', 'circles', 'groups', 'relationship', 'role', 'importance', 'met', 'birthday', 'links'];
 function personSame(a, b) { return JSON.stringify(a === undefined ? '' : a) === JSON.stringify(b === undefined ? '' : b); }
 function contactsForPerson(id) { return contactsList().filter(c => c.personId === id); }
 function threadsForPerson(id)  { return threadsList().filter(t => t.personId === id); }
@@ -7415,81 +7553,268 @@ function renderPeople() {
 }
 
 function peopleViewMode() {
-  try { const v = localStorage.getItem(PEOPLE_VIEW_KEY); if (v === 'group' || v === 'importance' || v === 'since') return v; } catch (e) { /* storage off */ }
-  return 'group';
+  try {
+    const v = localStorage.getItem(PEOPLE_VIEW_KEY);
+    if (v === 'group' || v === 'folders') return 'folders';   // v142: By group became Folders
+    if (v === 'orbit' || v === 'importance' || v === 'since') return v;
+  } catch (e) { /* storage off */ }
+  return 'folders';
 }
-// v129: the same rows, three ways. By group (circles inside each group; someone in two circles shows in both), by
-// importance, or the longest-since list from before.
+const PEOPLE_VIEWS = [['folders', 'Folders'], ['orbit', 'Orbit'], ['importance', 'Importance'], ['since', 'Longest since']];
+// v142: one search box over everyone, then the view he picked: Folders (tap into a group, one screen at any depth),
+// Orbit (you in the middle, his groups as bubbles, people on rings by how close they are), or the two lists from
+// before. The Family group shows as a tree.
 function renderPeopleList(body) {
   const people = peopleSorted();
   const mode = peopleViewMode();
   const head = `<div class="vault-section-head"><span class="vault-section-title">People</span><button type="button" class="vault-mini-btn" data-pact="add-person">+ Add person</button></div>`;
-  if (!people.length) {
+  if (!people.length && !peopleGroupsLive().length) {
     body.innerHTML = `<div class="vault-section">${head}<div class="people-empty">Add the people you want to keep up with.</div></div>`;
     return;
   }
-  const seg = `<div class="people-views" role="group" aria-label="Show people">${[['group', 'By group'], ['importance', 'By importance'], ['since', 'Longest since']].map(([k, l]) =>
+  const seg = `<div class="people-views" role="group" aria-label="Show people">${PEOPLE_VIEWS.map(([k, l]) =>
     `<button type="button" class="people-view-btn${mode === k ? ' on' : ''}" data-pact="people-view" data-view="${k}" aria-pressed="${mode === k}">${l}</button>`).join('')}</div>`;
-  const byRank = list => list.slice().sort((a, b) => personImportanceRank(a) - personImportanceRank(b) || String(a.name).localeCompare(String(b.name)));
-  const section = (title, list, sub) => list.length ? `<div class="people-sec"><div class="people-sec-title">${escapeHtml(title)}<span class="people-sec-n">${list.length}</span></div>${sub || ''}<div class="people-list">${list.map(peopleRowHtml).join('')}</div></div>` : '';
+  const search = `<input type="search" id="people-search" class="people-search" placeholder="Search people" autocomplete="off" aria-label="Search people" value="${escapeHtml(peopleQuery)}">`;
+  body.innerHTML = `<div class="vault-section">${head}${seg}${search}<div id="people-view-body">${peopleViewBodyHtml(mode, people)}</div></div>`;
+}
+function peopleViewBodyHtml(mode, people) {
+  people = people || peopleSorted();
+  const q = peopleQuery.trim().toLowerCase();
+  if (q) {
+    const hit = people.filter(p => String(p.name || '').toLowerCase().includes(q) || String(p.relationship || '').toLowerCase().includes(q)
+      || personGroupIds(p).some(g => peopleGroupPathText(g).toLowerCase().includes(q)));
+    return hit.length ? `<div class="people-list">${peopleByRank(hit).map(p => peopleRowHtml(p, personWhere(p))).join('')}</div>`
+      : `<div class="people-empty">No one matches "${escapeHtml(peopleQuery.trim())}".</div>`;
+  }
+  if (mode === 'orbit') return peopleOrbitHtml();
   if (mode === 'importance') {
-    const secs = PERSON_IMPORTANCE.map(g => section(g.label, people.filter(p => p.importance === g.id).sort((a, b) => String(a.name).localeCompare(String(b.name)))))
-      .concat(section('Not set', people.filter(p => !personImportanceLabel(p.importance)).sort((a, b) => String(a.name).localeCompare(String(b.name)))));
-    body.innerHTML = `<div class="vault-section">${head}${seg}${secs.join('')}</div>`;
-    return;
+    const section = (title, list) => list.length ? `<div class="people-sec"><div class="people-sec-title">${escapeHtml(title)}<span class="people-sec-n">${list.length}</span></div><div class="people-list">${list.map(p => peopleRowHtml(p)).join('')}</div></div>` : '';
+    const byName = list => list.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    return PERSON_IMPORTANCE.map(g => section(g.label, byName(people.filter(p => p.importance === g.id))))
+      .concat(section('Not set', byName(people.filter(p => !personImportanceLabel(p.importance))))).join('');
   }
-  if (mode === 'group') {
-    const secs = PERSON_GROUPS.concat([{ id: '', label: 'No group' }]).map(g => {
-      const inG = people.filter(p => (g.id ? p.group === g.id : !personGroupLabel(p.group)));
-      if (!inG.length) return '';
-      const circles = [];
-      inG.forEach(p => personCircles(p).forEach(c => { if (!circles.some(x => x.toLowerCase() === c.toLowerCase())) circles.push(c); }));
-      circles.sort((a, b) => inG.filter(p => personCircles(p).includes(b)).length - inG.filter(p => personCircles(p).includes(a)).length || a.localeCompare(b));
-      const loose = byRank(inG.filter(p => !personCircles(p).length));
-      const subs = circles.map(c => {
-        const inC = byRank(inG.filter(p => personCircles(p).some(x => x.toLowerCase() === c.toLowerCase())));
-        return `<div class="people-circle"><div class="people-circle-title">${escapeHtml(c)}<span class="people-sec-n">${inC.length}</span></div><div class="people-list">${inC.map(peopleRowHtml).join('')}</div></div>`;
-      }).join('');
-      return `<div class="people-sec"><div class="people-sec-title">${escapeHtml(g.label)}<span class="people-sec-n">${inG.length}</span></div>${loose.length ? `<div class="people-list">${loose.map(peopleRowHtml).join('')}</div>` : ''}${subs}</div>`;
-    });
-    body.innerHTML = `<div class="vault-section">${head}${seg}${secs.join('')}</div>`;
-    return;
-  }
-  body.innerHTML = `<div class="vault-section">${head}${seg}<div class="people-list">${people.map(peopleRowHtml).join('')}</div></div>`;
+  if (mode === 'since') return `<div class="people-list">${people.map(p => peopleRowHtml(p)).join('')}</div>`;
+  return peopleFoldersHtml(people);
+}
+function peopleByRank(list) { return list.slice().sort((a, b) => personImportanceRank(a) - personImportanceRank(b) || String(a.name).localeCompare(String(b.name))); }
+function peopleInitial(p) { return ((p && p.name || '?').trim().charAt(0) || '?').toUpperCase(); }
+function peopleCrumbs(gid, act) {
+  if (!gid) return '';   // at the top there's nowhere to go back to
+  return `<nav class="people-crumbs" aria-label="Where you are"><button type="button" class="people-crumb" data-pact="${act}" data-gid="">${act === 'orbit' ? 'You' : 'People'}</button>`
+    + peopleGroupPath(gid).map(g => `<span class="people-crumb-sep" aria-hidden="true">›</span><button type="button" class="people-crumb" data-pact="${act}" data-gid="${escapeHtml(g.id)}">${escapeHtml(g.label)}</button>`).join('') + '</nav>';
 }
 
-// Layout A — name + about + most-recent note; days-since top-right; Undo then
-// Saw bottom-right. No scores, streaks, colour or "overdue": days-since is a
-// plain number and the sort order is the only pressure (law 4).
-function peopleRowHtml(p) {
-    const last = lastContactDate(p.id);
-    const daysHtml = last == null ? 'never' : `${daysSinceContact(last)}d`;
-    const about = (p.about || '').trim();
-    const recent = mostRecentContact(p.id);
-    const note = recent ? (recent.note || '').trim() : '';
-    const aboutHtml = about ? `<div class="people-row-about">${escapeHtml(about)}</div>` : '';
-    const noteHtml  = note  ? `<div class="people-row-note">${escapeHtml(note)}</div>` : '';
-    // Undo is ABSENT from the DOM (not disabled) when there is no logged contact
-    // — nothing to mis-tap. Same pattern as v89's practising-card minus.
-    const undoBtn = recent
-      ? `<button type="button" class="people-row-btn" data-pact="undo-contact" data-id="${escapeHtml(p.id)}">Undo</button>`
-      : '';
-    const who = [p.relationship, p.role].filter(x => typeof x === 'string' && x.trim()).join(' · ');   // v129
-    const whoHtml = who ? `<div class="people-row-who">${escapeHtml(who)}</div>` : '';
-    return `
-      <div class="people-row" data-pact="open-person" data-id="${escapeHtml(p.id)}">
-        <div class="people-row-top">
-          <span class="people-row-name">${escapeHtml(p.name)}</span>
-          <span class="people-row-days">${escapeHtml(daysHtml)}</span>
-        </div>
-        ${whoHtml}
-        ${aboutHtml}
-        ${noteHtml}
-        <div class="people-row-controls">
-          ${undoBtn}
-          <button type="button" class="people-row-btn people-row-btn-saw" data-pact="saw-person" data-id="${escapeHtml(p.id)}">Saw</button>
-        </div>
+// Folders: the group he's in, its groups as tiles, then the people right in it (at the top: no group yet)
+function peopleFoldersHtml(people) {
+  if (peopleFolder && !findPeopleGroup(peopleFolder)) peopleFolder = '';
+  const g = findPeopleGroup(peopleFolder);
+  const tools = `<div class="people-gtools">` + (g ? `<button type="button" class="vault-mini-btn" data-pact="group-add" data-gid="${escapeHtml(g.id)}">+ Group</button>`
+      + `<button type="button" class="vault-mini-btn" data-pact="group-rename" data-gid="${escapeHtml(g.id)}">Rename</button>`
+      + `<button type="button" class="vault-mini-btn" data-pact="group-move" data-gid="${escapeHtml(g.id)}">Move</button>`
+      + `<button type="button" class="vault-mini-btn" data-pact="group-delete" data-gid="${escapeHtml(g.id)}">Delete</button>`
+    : `<button type="button" class="vault-mini-btn" data-pact="group-add" data-gid="">+ Group</button>`) + `</div>`;
+  const fam = peopleFamilyGroup();
+  let familyMode = 'tree';
+  try { if (localStorage.getItem(PEOPLE_FAMILY_KEY) === 'list') familyMode = 'list'; } catch (e) { /* storage off */ }
+  const isFamily = g && fam && g.id === fam.id;
+  const famSeg = isFamily ? `<div class="people-views people-views-2" role="group" aria-label="Show Family">${[['tree', 'Tree'], ['list', 'List']].map(([k, l]) =>
+    `<button type="button" class="people-view-btn${familyMode === k ? ' on' : ''}" data-pact="family-mode" data-view="${k}" aria-pressed="${familyMode === k}">${l}</button>`).join('')}</div>` : '';
+  if (isFamily && familyMode === 'tree') return peopleCrumbs(peopleFolder, 'folder') + tools + famSeg + peopleFamilyTreeHtml(g);
+  const tiles = peopleGroupKids(peopleFolder).map(k => {
+    const inK = peopleByRank(peopleInGroup(k.id, true)), sub = peopleGroupKids(k.id).length;
+    const faces = inK.slice(0, 3).map(p => `<span class="people-face">${escapeHtml(peopleInitial(p))}</span>`).join('');
+    return `<button type="button" class="people-tile" data-pact="folder" data-gid="${escapeHtml(k.id)}"><span class="people-tile-name">${escapeHtml(k.label)}</span>`
+      + `<span class="people-tile-n">${inK.length} ${inK.length === 1 ? 'person' : 'people'}${sub ? ` · ${sub} ${sub === 1 ? 'group' : 'groups'}` : ''}</span>`
+      + (faces ? `<span class="people-faces">${faces}</span>` : '') + `</button>`;
+  }).join('');
+  const here = peopleByRank(g ? peopleInGroup(g.id) : people.filter(p => !personGroupIds(p).length));
+  const rows = here.length ? (g ? '' : `<div class="people-sec-title">Not in a group<span class="people-sec-n">${here.length}</span></div>`)
+    + `<div class="people-list">${here.map(p => peopleRowHtml(p)).join('')}</div>` : '';
+  const empty = !tiles && !here.length ? `<div class="people-empty">${g ? 'No one in here yet. + Add person puts someone here, or tell the Hub.' : 'Make a group to start sorting people.'}</div>` : '';
+  return peopleCrumbs(peopleFolder, 'folder') + tools + famSeg + (tiles ? `<div class="people-tiles">${tiles}</div>` : '') + rows + empty;
+}
+
+// Orbit: the middle is you (or the group he tapped), its groups are bubbles sized by how many people are in them,
+// and the people right there sit on rings: inner circle and close on the inner ring, everyone else on the outer one.
+const PEOPLE_ORBIT_INNER = 10, PEOPLE_ORBIT_OUTER = 14;
+function peopleOrbitHtml() {
+  if (peopleOrbit && !findPeopleGroup(peopleOrbit)) peopleOrbit = '';
+  const mid = findPeopleGroup(peopleOrbit);
+  const kids = peopleGroupKids(peopleOrbit).map(k => ({ g: k, n: peopleInGroup(k.id, true).length }));
+  const here = peopleByRank(mid ? peopleInGroup(mid.id) : peopleList().filter(p => !personGroupIds(p).length));
+  const near = here.filter(p => personImportanceRank(p) <= 1), far = here.filter(p => personImportanceRank(p) > 1);
+  const C = 180, f = n => n.toFixed(1), short = (t, n) => (t.length > n ? t.slice(0, n - 1) + '…' : t);
+  let svg = `<circle class="orbit-ring" cx="${C}" cy="${C}" r="62"/><circle class="orbit-ring" cx="${C}" cy="${C}" r="118"/><circle class="orbit-ring" cx="${C}" cy="${C}" r="166"/>`;
+  const max = Math.max(1, ...kids.map(k => k.n));
+  kids.forEach((k, i) => {
+    const a = (-90 + i * 360 / kids.length) * Math.PI / 180, x = C + 118 * Math.cos(a), y = C + 118 * Math.sin(a);
+    const r = 22 + 16 * Math.sqrt(k.n / max);
+    svg += `<line class="orbit-spoke" x1="${C}" y1="${C}" x2="${f(x)}" y2="${f(y)}"/>`
+      + `<g class="orbit-group" data-pact="orbit" data-gid="${escapeHtml(k.g.id)}" role="button" tabindex="0" aria-label="${escapeHtml(k.g.label)}, ${k.n} ${k.n === 1 ? 'person' : 'people'}">`
+      + `<circle cx="${f(x)}" cy="${f(y)}" r="${f(r)}"/><text class="orbit-gname" x="${f(x)}" y="${f(y + 1)}">${escapeHtml(short(k.g.label, 10))}</text>`
+      + `<text class="orbit-gn" x="${f(x)}" y="${f(y + 15)}">${k.n}</text></g>`;
+  });
+  const ring = (list, R, cap, off) => {
+    const shown = list.slice(0, cap);
+    shown.forEach((p, j) => {
+      const a = (-90 + (j + off) * 360 / shown.length) * Math.PI / 180, x = C + R * Math.cos(a), y = C + R * Math.sin(a);
+      svg += `<g class="orbit-person orbit-imp-${escapeHtml(p.importance || 'none')}" data-pact="open-person" data-id="${escapeHtml(p.id)}" role="button" tabindex="0" aria-label="${escapeHtml(p.name)}">`
+        + `<circle cx="${f(x)}" cy="${f(y)}" r="9"/><text class="orbit-pname" x="${f(x)}" y="${f(y + 23)}">${escapeHtml(short(String(p.name || '').split(' ')[0], 10))}</text></g>`;
+    });
+    return list.length - shown.length;
+  };
+  const more = ring(near, 62, PEOPLE_ORBIT_INNER, 0.5) + ring(far, 166, PEOPLE_ORBIT_OUTER, kids.length ? 0.5 : 0);
+  svg += `<g class="orbit-mid"><circle cx="${C}" cy="${C}" r="32"/><text class="orbit-mname" x="${C}" y="${C + 5}">${escapeHtml(short(mid ? mid.label : 'You', 10))}</text></g>`;
+  const note = !kids.length && !here.length ? `<div class="people-empty">No one in here yet.</div>` : '';
+  const moreHtml = more > 0 ? `<button type="button" class="vault-mini-btn people-orbit-more" data-pact="folder-open" data-gid="${escapeHtml(peopleOrbit)}">${more} more: open in Folders</button>` : '';
+  return peopleCrumbs(peopleOrbit, 'orbit') + `<svg class="people-orbit" viewBox="-14 -14 388 388" role="img" aria-label="${escapeHtml(mid ? mid.label : 'Your people')}">${svg}</svg>` + note + moreHtml;
+}
+
+// Family as a real tree: a row for each generation, from how each person is related to him (their relationship, in
+// his words). Mom's side on the left, Dad's on the right. Someone with no relationship it can read waits underneath.
+const FAMILY_ROWS = [
+  { gen: 2, label: 'Grandparents', re: /\b(great[- ]?)?(grand(ma|pa|mother|father|parent|dad|mom)s?|granny|gran|nana|papa|mimi|meemaw|memaw|pawpaw|grammy|gramps|pop-?pop|poppy)\b/ },
+  { gen: 1, label: 'Parents, aunts and uncles', re: /\b(mom|mother|mama|mommy|dad|father|daddy|step-?(mom|dad|mother|father)|parents?|aunt|auntie|aunty|uncle)s?\b/ },
+  { gen: 0, label: 'You, siblings and cousins', re: /\b(brother|sister|sibling|twin|cousin|half-?(brother|sister)|step-?(brother|sister)|wife|husband|girlfriend|boyfriend|partner|fianc[eé]e?|(brother|sister)-in-law)s?\b/ },
+  { gen: -1, label: 'Kids, nieces and nephews', re: /\b(son|daughter|niece|nephew|kid|child|stepson|stepdaughter)s?\b/ },
+  { gen: -2, label: 'Grandkids', re: /\b(grandson|granddaughter|grandkid|grandchild)(ren|s)?\b/ }
+];
+function familyGen(p) {
+  const t = String(p.relationship || p.role || '').toLowerCase().replace(/[’`]/g, "'");
+  if (!t.trim()) return null;
+  // someone's someone ("Aunt Kim's son", "Mom's dad"): a generation from theirs
+  if (/\b(mom|mother|dad|father)\b[^,]*'s (mom|mother|dad|father|parents?)\b/.test(t)) return 2;
+  if (/\b(aunt|uncle)\b[^,]*'s (son|daughter|kids?|child|boy|girl)\b/.test(t)) return 0;
+  if (/\b(brother|sister)\b[^,]*'s (son|daughter|kids?|child|boy|girl)\b/.test(t)) return -1;
+  for (const r of FAMILY_ROWS.slice().sort((a, b) => (a.gen === -2 ? -1 : 0) - (b.gen === -2 ? -1 : 0))) if (r.re.test(t)) return r.gen;
+  return null;
+}
+function familySide(p) {
+  const t = String(p.relationship || '').toLowerCase().replace(/[’`]/g, "'").trim();
+  if (/^(my )?(dad|father|daddy)$/.test(t)) return 1.5;   // Dad after anyone not on a side (Mom sorts first there anyway)
+  return /\b(mom|mother|mama)'?s\b|maternal/.test(t) ? 0 : /\b(dad|father)'?s\b|paternal/.test(t) ? 2 : 1;
+}
+function peopleFamilyTreeHtml(g) {
+  const fam = peopleInGroup(g.id, true);
+  const box = p => `<button type="button" class="ftree-box" data-pact="open-person" data-id="${escapeHtml(p.id)}"><span class="ftree-name">${escapeHtml(p.name)}</span>`
+    + (p.relationship ? `<span class="ftree-rel">${escapeHtml(p.relationship)}</span>` : '') + `</button>`;
+  const core = p => /^(my )?(mom|mother|dad|father|brother|sister|grandma|grandpa|nana|papa)$/i.test(String(p.relationship || '').trim()) ? 0 : 1;
+  const order = list => list.slice().sort((a, b) => familySide(a) - familySide(b) || core(a) - core(b) || String(a.name).localeCompare(String(b.name)));
+  const rows = FAMILY_ROWS.map(r => {
+    const list = order(fam.filter(p => familyGen(p) === r.gen));
+    if (r.gen !== 0 && !list.length) return '';
+    let boxes = list.map(box);
+    if (r.gen === 0) {   // you go between Mom's side and the rest
+      const at = list.filter(p => familySide(p) < 1).length;
+      boxes.splice(at, 0, `<span class="ftree-box ftree-you"><span class="ftree-name">You</span></span>`);
+    }
+    return `<div class="ftree-row"><div class="ftree-label">${escapeHtml(r.label)}</div><div class="ftree-boxes">${boxes.join('')}</div></div>`;
+  }).join('');
+  const loose = order(fam.filter(p => familyGen(p) == null));
+  const looseHtml = loose.length ? `<div class="ftree-loose"><div class="people-sec-title">Not placed yet<span class="people-sec-n">${loose.length}</span></div>`
+    + `<div class="people-empty">Give them a relationship (like "Mom's sister") and they get their spot.</div><div class="ftree-boxes">${loose.map(box).join('')}</div></div>` : '';
+  const sub = peopleGroupKids(g.id);
+  const subHtml = sub.length ? `<div class="people-tiles">${sub.map(k => `<button type="button" class="people-tile" data-pact="family-list" data-gid="${escapeHtml(k.id)}"><span class="people-tile-name">${escapeHtml(k.label)}</span><span class="people-tile-n">${peopleInGroup(k.id, true).length} people</span></button>`).join('')}</div>` : '';
+  return `<div class="ftree">${rows}</div>${looseHtml}${subHtml}`;
+}
+
+// v142: one line a person (the briefing has the rest): initial, name, who they are to him, days since, Saw. Undo
+// shows only for a Saw from today (the tap it's there to take back).
+function peopleRowHtml(p, whoText) {
+  const last = lastContactDate(p.id);
+  const daysHtml = last == null ? 'never' : `${daysSinceContact(last)}d`;
+  const recent = mostRecentContact(p.id);
+  const undoBtn = recent && recent.date === todayDate()
+    ? `<button type="button" class="people-row-btn people-row-btn-sm" data-pact="undo-contact" data-id="${escapeHtml(p.id)}">Undo</button>` : '';
+  const who = whoText != null ? whoText : [p.relationship, p.role].filter(x => typeof x === 'string' && x.trim()).join(' · ');
+  return `
+      <div class="people-row people-row-c" data-pact="open-person" data-id="${escapeHtml(p.id)}">
+        <span class="people-av" aria-hidden="true">${escapeHtml(peopleInitial(p))}</span>
+        <span class="people-row-main"><span class="people-row-name">${escapeHtml(p.name)}</span>${who ? `<span class="people-row-who">${escapeHtml(who)}</span>` : ''}</span>
+        <span class="people-row-days">${escapeHtml(daysHtml)}</span>
+        ${undoBtn}<button type="button" class="people-row-btn people-row-btn-saw people-row-btn-sm" data-pact="saw-person" data-id="${escapeHtml(p.id)}">Saw</button>
       </div>`;
+}
+
+// ---- v142: his groups, made and changed in the app ----
+function peopleGroupLabelTaken(label, parent, selfId) {
+  return peopleGroupKids(parent).some(g => g.id !== selfId && g.label.toLowerCase() === label.toLowerCase());
+}
+function openPeopleGroupSheet(mode, gid) {   // mode: add (gid = where), rename, move
+  const panel = document.getElementById('people-sheet-panel');
+  if (!panel) return;
+  const g = mode === 'add' ? null : findPeopleGroup(gid);
+  if (mode !== 'add' && !g) return;
+  const title = mode === 'add' ? (gid ? `New group in ${escapeHtml(findPeopleGroup(gid) ? findPeopleGroup(gid).label : '')}` : 'New group') : mode === 'rename' ? 'Rename group' : `Move ${escapeHtml(g.label)}`;
+  let field;
+  if (mode === 'move') {
+    const inside = peopleGroupSubtree(g.id);
+    const opts = peopleGroupsLive().filter(x => !inside.has(x.id)).map(x => ({ id: x.id, t: peopleGroupPathText(x.id) })).sort((a, b) => a.t.localeCompare(b.t));
+    field = `<label class="people-log-label" for="pgroup-parent">Put it inside</label><select id="pgroup-parent" class="people-log-date"><option value="">The top (no group around it)</option>`
+      + opts.map(o => `<option value="${escapeHtml(o.id)}"${o.id === peopleGroupParent(g) ? ' selected' : ''}>${escapeHtml(o.t)}</option>`).join('') + `</select>`;
+  } else {
+    field = `<label class="people-log-label" for="pgroup-name">Name</label><input type="text" id="pgroup-name" class="people-log-date" maxlength="${PEOPLE_GROUP_LABEL_MAX}" autocomplete="off" placeholder="Nighthawks" value="${g ? escapeHtml(g.label) : ''}">`;
+  }
+  panel.innerHTML = `<div class="people-sheet-head"><h3 class="people-sheet-title">${title}</h3></div>${field}
+    <div class="people-sheet-err" id="pgroup-err" hidden></div>
+    <div class="people-sheet-actions"><button type="button" class="btn" data-pgroup="cancel">Cancel</button><button type="button" class="btn btn-primary" data-pgroup="save">Save</button></div>`;
+  peopleSheet.classList.add('open');
+  panel.querySelectorAll('[data-pgroup]').forEach(btn => btn.addEventListener('click', () => {
+    if (btn.dataset.pgroup === 'cancel') return closePeopleSheet();
+    const err = msg => { const e = document.getElementById('pgroup-err'); e.textContent = msg; e.hidden = false; };
+    if (mode === 'move') {
+      const to = document.getElementById('pgroup-parent').value;
+      if (to && peopleGroupSubtree(g.id).has(to)) return err('A group can\'t go inside itself.');
+      if (peopleGroupLabelTaken(g.label, to, g.id)) return err(`There's already a ${g.label} there.`);
+      const rec = state.peopleGroups.find(x => x && x.id === g.id);
+      rec.parent = to; rec.updatedAt = nowIso();
+    } else {
+      const label = peopleCleanLabel(document.getElementById('pgroup-name').value);
+      if (!label) return err('Give it a name.');
+      const parent = mode === 'add' ? (gid || '') : peopleGroupParent(g);
+      if (peopleGroupLabelTaken(label, parent, g && g.id)) return err(`There's already a group called ${label} there.`);
+      if (mode === 'add') {
+        if (!Array.isArray(state.peopleGroups)) state.peopleGroups = [];
+        state.peopleGroups.push({ id: uuid(), label, parent, createdAt: nowIso() });
+      } else {
+        const rec = state.peopleGroups.find(x => x && x.id === g.id);
+        rec.label = label; rec.updatedAt = nowIso();
+      }
+    }
+    closePeopleSheet();
+    saveState(); render();
+  }));
+  requestAnimationFrame(() => { const n = document.getElementById('pgroup-name'); if (n) n.focus(); });
+}
+// Deleting a group never deletes anyone: its people and groups move up a level, and it says so first.
+function deletePeopleGroup(gid) {
+  const g = findPeopleGroup(gid);
+  if (!g) return;
+  const up = peopleGroupParent(g), kids = peopleGroupKids(g.id), ppl = peopleInGroup(g.id);
+  const parts = [];
+  if (ppl.length) parts.push(`${ppl.length} ${ppl.length === 1 ? 'person' : 'people'}`);
+  if (kids.length) parts.push(`${kids.length} ${kids.length === 1 ? 'group' : 'groups'}`);
+  const msg = `Delete the group "${g.label}"?\n\n` + (parts.length ? `The ${parts.join(' and ')} in it move up to ${up ? peopleGroupPathText(up) : 'the top'}. ` : '') + 'No one is deleted.';
+  if (!confirm(msg)) return;
+  kids.forEach(k => { const rec = state.peopleGroups.find(x => x && x.id === k.id); rec.parent = up; rec.updatedAt = nowIso(); });
+  ppl.forEach(p => { p.groups = [...new Set(personGroupIds(p).map(x => (x === g.id ? up : x)).filter(Boolean))]; });
+  tombstone('peopleGroups', g.id);
+  state.peopleGroups = asArray(state.peopleGroups).filter(x => !x || x.id !== g.id);
+  if (peopleFolder === g.id) peopleFolder = up;
+  if (peopleOrbit === g.id) peopleOrbit = up;
+  saveState(); render();
+}
+function onPeopleSearch(e) {
+  if (!e.target || e.target.id !== 'people-search') return;
+  peopleQuery = e.target.value || '';
+  const box = document.getElementById('people-view-body');
+  if (box) box.innerHTML = peopleViewBodyHtml(peopleViewMode());
+}
+function onPeopleBodyKey(e) {
+  if ((e.key === 'Enter' || e.key === ' ') && e.target && e.target.getAttribute && e.target.getAttribute('role') === 'button' && e.target.closest('.people-orbit')) {
+    e.preventDefault();
+    onPeopleBodyClick(e);
+  }
 }
 
 // The briefing — name + about, one-tap log, then history (newest first).
@@ -7545,7 +7870,7 @@ function renderPersonDetail(body, p) {
 function personProfileHtml(p) {
   const rows = [];
   const row = (k, v) => { if (v) rows.push(`<div class="people-prof-row"><span class="people-prof-k">${k}</span><span class="people-prof-v">${v}</span></div>`); };
-  row('Group', escapeHtml(personWhere(p)));
+  row('Groups', personGroupIds(p).map(g => `<button type="button" class="people-link" data-pact="folder-open" data-gid="${escapeHtml(g)}">${escapeHtml(peopleGroupPathText(g))}</button>`).join(' '));   // v142
   row('Relationship', escapeHtml(p.relationship || ''));
   row('Role', escapeHtml(p.role || ''));
   row('Importance', escapeHtml(personImportanceLabel(p.importance)));
@@ -7573,7 +7898,16 @@ function onPeopleBodyClick(e) {
   const el = e.target.closest('[data-pact]');
   if (!el) return;
   const act = el.dataset.pact, id = el.dataset.id;
-  if      (act === 'add-person')    addPerson();
+  if      (act === 'add-person')    openPersonSheet(null, peopleViewMode() === 'folders' ? peopleFolder : (peopleViewMode() === 'orbit' ? peopleOrbit : ''));
+  else if (act === 'folder')        { peopleFolder = el.dataset.gid || ''; renderPeople(); }   // v142
+  else if (act === 'orbit')         { peopleOrbit = el.dataset.gid || ''; renderPeople(); }
+  else if (act === 'folder-open')   { try { localStorage.setItem(PEOPLE_VIEW_KEY, 'folders'); } catch (err) { /* storage off */ } peopleFolder = el.dataset.gid || ''; peopleQuery = ''; peopleView = 'list'; peopleSelectedId = null; renderPeople(); }
+  else if (act === 'family-mode')   { try { localStorage.setItem(PEOPLE_FAMILY_KEY, el.dataset.view); } catch (err) { /* storage off */ } renderPeople(); }
+  else if (act === 'family-list')   { peopleFolder = el.dataset.gid || ''; renderPeople(); }
+  else if (act === 'group-add')     openPeopleGroupSheet('add', el.dataset.gid || '');
+  else if (act === 'group-rename')  openPeopleGroupSheet('rename', el.dataset.gid);
+  else if (act === 'group-move')    openPeopleGroupSheet('move', el.dataset.gid);
+  else if (act === 'group-delete')  deletePeopleGroup(el.dataset.gid);
   else if (act === 'open-person')   { peopleSelectedId = id; peopleView = 'detail'; renderPeople(); }
   else if (act === 'rename-person') renamePerson(id);
   else if (act === 'delete-person') deletePerson(id);
@@ -7587,11 +7921,12 @@ function onPeopleBodyClick(e) {
 function addPerson() { openPersonSheet(null); }
 function renamePerson(id) { openPersonSheet(id); }
 
-function openPersonSheet(id) {
+function openPersonSheet(id, inGroup) {
   const panel = document.getElementById('people-sheet-panel');
   if (!panel) return;
   const p = id ? findPerson(id) : null;
   if (id && !p) return;
+  personSheetGroups = p ? personGroupIds(p) : (findPeopleGroup(inGroup) ? [inGroup] : []);   // v142: a new person starts in the group he's in
   panel.innerHTML = `
     <div class="people-sheet-head"><h3 class="people-sheet-title">${p ? 'Edit person' : 'Add person'}</h3></div>
     <label class="people-log-label" for="person-name">Name</label>
@@ -7609,6 +7944,27 @@ function openPersonSheet(id) {
     if (btn.dataset.person === 'cancel') closePeopleSheet();
     else savePersonSheet(id);
   }));
+  const groupsBox = document.getElementById('person-groups');   // v142
+  if (groupsBox) groupsBox.addEventListener('click', e => {
+    const rm = e.target.closest('[data-grp-rm]'), add = e.target.closest('[data-grp-add]'), mk = e.target.closest('[data-grp-new]');
+    const err = document.getElementById('person-err');
+    if (rm) personSheetGroups.splice(Number(rm.dataset.grpRm), 1);
+    else if (add) {
+      const v = document.getElementById('person-group-add').value;
+      if (!v || personSheetGroups.includes(v)) return;
+      personSheetGroups.push(v);
+    } else if (mk) {
+      const label = peopleCleanLabel(document.getElementById('person-group-new').value), parent = document.getElementById('person-group-new-parent').value;
+      if (!label) return;
+      if (peopleGroupLabelTaken(label, parent)) { if (err) { err.textContent = `There's already a group called ${label} there.`; err.hidden = false; } return; }
+      const g = { id: uuid(), label, parent, createdAt: nowIso() };
+      if (!Array.isArray(state.peopleGroups)) state.peopleGroups = [];
+      state.peopleGroups.push(g);
+      personSheetGroups.push(g.id);
+    } else return;
+    if (err) err.hidden = true;
+    groupsBox.innerHTML = personSheetGroupsHtml();
+  });
   const linksBox = document.getElementById('person-links');
   if (linksBox) linksBox.addEventListener('click', e => {   // v129: links on the sheet
     const rm = e.target.closest('[data-link-rm]'), add = e.target.closest('[data-link-add]');
@@ -7625,6 +7981,17 @@ function openPersonSheet(id) {
 
 // v129: every People v2 field on the sheet. Links: the ones he has, each with ✕, and one row to add another.
 let personSheetLinks = [];
+let personSheetGroups = [];   // v142: the ids of the groups on the sheet
+function personSheetGroupsHtml() {
+  const chips = personSheetGroups.filter(id => findPeopleGroup(id)).map((id, i) => `<span class="people-gchip">${escapeHtml(peopleGroupPathText(id))}<button type="button" class="people-gchip-x" data-grp-rm="${i}" aria-label="Take out of ${escapeHtml(peopleGroupPathText(id))}">✕</button></span>`).join('');
+  const all = peopleGroupsLive().map(g => ({ id: g.id, t: peopleGroupPathText(g.id) })).sort((a, b) => a.t.localeCompare(b.t));
+  const left = all.filter(o => !personSheetGroups.includes(o.id));
+  return (chips ? `<div class="people-gchips">${chips}</div>` : `<div class="people-log-hint">Not in a group yet.</div>`)
+    + (left.length ? `<div class="people-sheet-gadd"><select id="person-group-add" class="people-log-date" aria-label="Add to a group"><option value="">Add to a group…</option>${left.map(o => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.t)}</option>`).join('')}</select><button type="button" class="btn" data-grp-add="1">Add</button></div>` : '')
+    + `<div class="people-sheet-gadd"><input type="text" id="person-group-new" class="people-log-date" maxlength="${PEOPLE_GROUP_LABEL_MAX}" autocomplete="off" placeholder="Or make a new group" aria-label="New group name">`
+    + `<select id="person-group-new-parent" class="people-log-date" aria-label="Inside"><option value="">at the top</option>${all.map(o => `<option value="${escapeHtml(o.id)}">in ${escapeHtml(o.t)}</option>`).join('')}</select>`
+    + `<button type="button" class="btn" data-grp-new="1">Make it</button></div>`;
+}
 function personSheetFields(p) {
   personSheetLinks = p ? personLinks(p).map(l => ({ to: l.to, as: l.as })) : [];
   const opt = (list, cur, none) => `<option value="">${none}</option>` + list.map(g => `<option value="${g.id}"${cur === g.id ? ' selected' : ''}>${g.label}</option>`).join('');
@@ -7633,12 +8000,9 @@ function personSheetFields(p) {
   const days = Array.from({ length: 31 }, (_, i) => `<option value="${String(i + 1).padStart(2, '0')}"${Number(m[3]) === i + 1 ? ' selected' : ''}>${i + 1}</option>`).join('');
   const v = k => escapeHtml(p && typeof p[k] === 'string' ? p[k] : '');
   return `
-    <div class="people-sheet-grid">
-      <div><label class="people-log-label" for="person-group">Group</label><select id="person-group" class="people-log-date">${opt(PERSON_GROUPS, p && p.group, 'None')}</select></div>
-      <div><label class="people-log-label" for="person-importance">Importance</label><select id="person-importance" class="people-log-date">${opt(PERSON_IMPORTANCE, p && p.importance, 'Not set')}</select></div>
-    </div>
-    <label class="people-log-label" for="person-circles">Circles <span class="people-log-hint">(inside the group, comma between: UNG, Nighthawks)</span></label>
-    <input type="text" id="person-circles" class="people-log-date" autocomplete="off" value="${escapeHtml(personCircles(p || {}).join(', '))}">
+    <div class="people-log-label">Groups <span class="people-log-hint">(as many as you want)</span></div>
+    <div id="person-groups">${personSheetGroupsHtml()}</div>
+    <label class="people-log-label" for="person-importance">Importance</label><select id="person-importance" class="people-log-date">${opt(PERSON_IMPORTANCE, p && p.importance, 'Not set')}</select>
     <label class="people-log-label" for="person-relationship">Relationship to you</label>
     <input type="text" id="person-relationship" class="people-log-date" maxlength="${PERSON_MAX.relationship}" autocomplete="off" placeholder="roommate, sister, Dad's coworker" value="${v('relationship')}">
     <label class="people-log-label" for="person-role">Role in your life</label>
@@ -7666,8 +8030,8 @@ function personSheetProfile(selfId) {
   const val = id => (document.getElementById(id) || {}).value || '';
   const mo = val('person-bmonth'), d = val('person-bday'), y = val('person-byear').trim();
   const birthday = mo && d ? (y ? `${y}-${mo}-${d}` : `${mo}-${d}`) : '';
-  return personProfileFrom({ group: val('person-group'), importance: val('person-importance'),
-    circles: val('person-circles').split(','), relationship: val('person-relationship'), role: val('person-role'),
+  return personProfileFrom({ groups: personSheetGroups.filter(id => findPeopleGroup(id)), importance: val('person-importance'),   // v142
+    relationship: val('person-relationship'), role: val('person-role'),
     met: val('person-met'), birthday, links: personSheetLinks }, selfId);
 }
 function savePersonSheet(id) {
@@ -8462,6 +8826,7 @@ function renderStatsOverview() {
 }
 
 const STATS_DOORWAYS = [
+  { key: 'days',     icon: 'journal', name: 'Day grades', sub: 'How each day went' },   // v142
   { key: 'habits',   icon: 'habits',  name: 'Habits',   sub: 'Streaks & heatmaps' },
   { key: 'sleep',    icon: 'sleep',  name: 'Sleep',    sub: 'Bedtime & hours' },
   { key: 'franklin', icon: 'franklin', name: 'Franklin', sub: 'Off-track trend' },
@@ -8845,6 +9210,7 @@ function renderJournalDoorway() {
           </div>
           ${readLine}
           ${e.text ? `<div class="jd-entry-text">${escapeHtml(e.text)}</div>` : ''}
+          ${(e.tomorrow || '').trim() ? `<div class="jd-entry-tomorrow">Wanted the next day: ${escapeHtml(e.tomorrow)}</div>` : ''}
           ${reading}
         </div>`;
       }).join('')
@@ -8890,6 +9256,41 @@ function openJournalDoorway() {
   journalStatsOverlay.classList.add('open');
 }
 function closeJournalDoorway() { journalStatsOverlay.classList.remove('open'); }
+
+// v142: Day grades. The last five weeks as dots (a day with no grade stays empty), this month's counts, and every
+// grade newest first with its lines. It counts what the bot wrote; it adds no score of its own.
+function renderDaysDoorway() {
+  const body = document.getElementById('daysstats-body');
+  if (!body) return;
+  const grades = dayGradesLive().slice().sort((a, b) => b.date.localeCompare(a.date));
+  const today = todayDate();
+  if (!grades.length) {
+    body.innerHTML = `<div class="vault-section"><div class="code-empty">No grades yet. The tracker bot writes one each morning for the day before, `
+      + `from what you planned and what you did.</div></div>`;
+    return;
+  }
+  const by = Object.fromEntries(grades.map(g => [g.date, g]));
+  const start = addDays(startOfWeek(today), -28);
+  let dots = '';
+  for (let i = 0; i < 35; i++) {
+    const d = addDays(start, i), g = by[d];
+    const label = parseYmd(d).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+    dots += d > today ? '<span class="dg-dot dg-dot-future"></span>'
+      : `<span class="dg-dot${g ? ' dg-' + g.verdict : ''}" title="${escapeHtml(label + (g ? ': ' + dayGradeLabel(g.verdict) : ''))}"></span>`;
+  }
+  const month = today.slice(0, 7), counts = { good: 0, mixed: 0, off: 0 };
+  grades.filter(g => g.date.slice(0, 7) === month).forEach(g => { counts[g.verdict]++; });
+  const tiles = DAY_GRADES.map(x => `<div class="jd-tile dg-tile dg-${x.id}"><div class="jd-tile-count">${counts[x.id]}</div><div class="jd-tile-label">${escapeHtml(x.label)}</div></div>`).join('');
+  const heads = ['S', 'M', 'T', 'W', 'T', 'F', 'S'].map(x => `<span class="dg-dow">${x}</span>`).join('');
+  body.innerHTML = `
+    <div class="vault-section"><div class="vault-section-head"><span class="vault-section-title">Last 5 weeks</span></div>
+      <div class="dg-grid">${heads}${dots}</div></div>
+    <div class="vault-section"><div class="vault-section-head"><span class="vault-section-title">This month</span></div><div class="jd-tiles dg-tiles">${tiles}</div></div>
+    <div class="vault-section"><div class="vault-section-head"><span class="vault-section-title">Every day</span></div>
+      ${grades.slice(0, 120).map(g => dayGradeHtml(g, parseYmd(g.date).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' }))).join('')}</div>`;
+}
+function openDaysDoorway() { renderDaysDoorway(); document.getElementById('daysstats-overlay').classList.add('open'); }
+function closeDaysDoorway() { document.getElementById('daysstats-overlay').classList.remove('open'); }
 
 // ---------------- Habits doorway — Space list -> expand -> per-habit heatmap ----------------
 
@@ -12469,6 +12870,9 @@ const MERGE_COLLECTIONS = [
   { key: 'timeCats', get: s => s.timeCats, set: (s, v) => { s.timeCats = v; } },
   // v139: projects (union by id + tombstones, like goals)
   { key: 'timeProjects', get: s => s.timeProjects, set: (s, v) => { s.timeProjects = v; } },
+  // v142: his People groups and the day grades (union by id + tombstones, like projects)
+  { key: 'peopleGroups', get: s => s.peopleGroups, set: (s, v) => { s.peopleGroups = v; } },
+  { key: 'dayGrades', get: s => s.dayGrades, set: (s, v) => { s.dayGrades = v; } },
   // v130: "No" to "Did you do this?" (union by id + tombstones, so his answer on one device holds on the other)
   { key: 'notDone',  get: s => s.notDone,  set: (s, v) => { s.notDone = v; } }
 ];
@@ -13347,13 +13751,16 @@ const INBOX_V104_OPS = ['edit_item', 'delete_item', 'uncomplete_item', 'uncheck_
   // v139: projects
   'add_time_project', 'edit_time_project', 'delete_time_project', 'set_entry_project',
   // v141: focus types from the Hub
-  'add_focus_type', 'archive_focus_type'];
+  'add_focus_type', 'archive_focus_type',
+  // v142: his People groups and the day grade
+  'add_people_group', 'edit_people_group', 'delete_people_group', 'set_day_grade', 'delete_day_grade'];
 // v110: rows sent together share created_at, so a new person goes in before the
 // conversation logged with them, and removing a person waits for their
 // conversations to go first (Undo sends both at once).
 const INBOX_RANK = { add_person: 0, delete_person: 2, add_goal: 0, delete_goal: 2, add_week_item: 0, delete_week_item: 2,
   add_time_project: 0, delete_time_project: 2,
-  add_focus_type: 0, archive_focus_type: 0 };   // v141: a focus type before the sessions logged under it   // v139: a project before the entries that name it   // v133: a goal before its tasks, its tasks before it goes
+  add_focus_type: 0, archive_focus_type: 0,
+  add_people_group: -1, delete_people_group: 3 };   // v142: a group before the people put in it, and gone only after they're out   // v141: a focus type before the sessions logged under it   // v139: a project before the entries that name it   // v133: a goal before its tasks, its tasks before it goes
 const INBOX_NAME_MAX = 80, INBOX_ABOUT_MAX = 240, INBOX_RECAP_MAX = 2000, INBOX_NOTE_MAX = 400;
 const INBOX_REVIEW_KEYS = ['q1', 'q2', 'q3', 'q4', 'q5', 'social'];
 const INBOX_REVIEW_MAX = 4000;
@@ -13792,6 +14199,7 @@ function applyInboxRow(row) {
     if (about === null) return reject('invalid about');
     const prof = personProfileFrom(Object.fromEntries(PERSON_PROFILE_KEYS.filter(k => p[k] !== undefined).map(k => [k, p[k]])), row.op_id);   // v129
     if (prof.err) return reject(prof.err);
+    personOldGroupsToGroups({}, prof.set);   // v142
     peopleList().push(Object.assign({ id: row.op_id, name, about: about || '', createdAt: todayDate() }, prof.set));
     return done(null, true);
   }
@@ -13806,6 +14214,7 @@ function applyInboxRow(row) {
     if (name === null || name === '' || about === null) return reject('invalid set');
     const prof = personProfileFrom(Object.fromEntries(PERSON_PROFILE_KEYS.filter(k => set[k] !== undefined).map(k => [k, set[k]])), person.id);   // v129
     if (prof.err) return reject(prof.err);
+    personOldGroupsToGroups(person, prof.set);   // v142
     const changed = Object.keys(prof.set).filter(k => !personSame(person[k], prof.set[k]));
     if ((name === undefined || name === person.name) && (about === undefined || about === (person.about || '')) && !changed.length) return done('already so');
     if (name !== undefined) person.name = name;
@@ -14008,6 +14417,87 @@ function applyInboxRow(row) {
     if (want && focusTypesActive().filter(x => x.id !== t.id).length < 1) return reject('his only active focus type');
     t.archived = want;
     if (want && state.focusLastType === t.id) { state.focusLastType = focusTypesActive()[0].id; state.focusLastTypeAt = nowIso(); }
+    return done(null, true);
+  }
+
+  // ---- v142 (Dec 19): his People groups from the Hub. One add makes a whole chain (Friends › UNG › Nighthawks):
+  // groups: [{id, label}] top down under parent_id, skipping any already there. One delete takes a list, deepest
+  // first, and leaves any group that still has someone or a group in it. ----
+  if (row.op === 'add_people_group') {
+    const chain = Array.isArray(p.groups) ? p.groups : null;
+    if (!chain || !chain.length || chain.length > 10) return reject('groups: 1 to 10 {id, label}, top down');
+    let parent = p.parent_id == null ? '' : p.parent_id;
+    if (parent !== '' && !findPeopleGroup(parent)) return reject('parent group not found');
+    const plan = [];
+    for (const x of chain) {
+      const label = x ? inboxText(x.label, PEOPLE_GROUP_LABEL_MAX) : null;
+      if (!x || typeof x.id !== 'string' || !x.id || !label) return reject('groups: each {id, label of 1 to ' + PEOPLE_GROUP_LABEL_MAX + ' characters}');
+      if (tomb['peopleGroups:' + x.id]) return done('deleted in app');
+      const have = findPeopleGroup(x.id) || plan.find(g => g.id === x.id);
+      if (!have) {
+        const taken = peopleGroupKids(parent).concat(plan.filter(g => g.parent === parent)).find(g => g.label.toLowerCase() === label.toLowerCase());
+        if (taken) return reject('there is already a group called ' + taken.label + ' there');
+        plan.push({ id: x.id, label, parent, by: 'pc', createdAt: createdAt.toISOString() });
+      }
+      parent = x.id;
+    }
+    if (!plan.length) return done('already present');
+    if (!Array.isArray(state.peopleGroups)) state.peopleGroups = [];
+    state.peopleGroups.push(...plan);
+    return done(null, true);
+  }
+  if (row.op === 'edit_people_group') {
+    const g = findPeopleGroup(p.group_id);
+    if (!g) return reject('group not found');
+    const set = (p.set && typeof p.set === 'object' && !Array.isArray(p.set)) ? p.set : null;
+    if (!set || !Object.keys(set).length || Object.keys(set).some(k => k !== 'label' && k !== 'parent_id')) return reject('set: label and/or parent_id');
+    const label = set.label === undefined ? g.label : inboxText(set.label, PEOPLE_GROUP_LABEL_MAX);
+    if (!label) return reject('label: 1 to ' + PEOPLE_GROUP_LABEL_MAX + ' characters');
+    const parent = set.parent_id === undefined ? peopleGroupParent(g) : (set.parent_id || '');
+    if (parent && !findPeopleGroup(parent)) return reject('parent group not found');
+    if (parent && peopleGroupSubtree(g.id).has(parent)) return reject('a group can\'t go inside itself');
+    if (peopleGroupKids(parent).some(x => x.id !== g.id && x.label.toLowerCase() === label.toLowerCase())) return reject('there is already a group called ' + label + ' there');
+    if (label === g.label && parent === peopleGroupParent(g)) return done('already so');
+    const rec = state.peopleGroups.find(x => x && x.id === g.id);
+    Object.assign(rec, { label, parent, updatedAt: nowIso() });
+    return done(null, true);
+  }
+  if (row.op === 'delete_people_group') {   // only Undo sends it
+    const ids = Array.isArray(p.group_ids) ? p.group_ids.filter(x => typeof x === 'string') : null;
+    if (!ids || !ids.length) return reject('group_ids: a list, deepest first');
+    let gone = 0, kept = 0;
+    for (const id of ids) {
+      const g = findPeopleGroup(id);
+      if (!g) continue;
+      if (peopleGroupKids(g.id).length || peopleInGroup(g.id).length) { kept++; continue; }
+      tombstone('peopleGroups', g.id);
+      state.peopleGroups = asArray(state.peopleGroups).filter(x => !x || x.id !== g.id);
+      if (peopleFolder === g.id) peopleFolder = '';
+      if (peopleOrbit === g.id) peopleOrbit = '';
+      gone++;
+    }
+    if (!gone) return done(kept ? 'has people or groups' : 'already deleted');
+    return done(kept ? kept + ' kept: they have people or groups' : null, true);
+  }
+
+  // ---- v142 (Dec 19): the tracker bot's grade of a day. One per day (dg-<date>); a new one replaces it. ----
+  if (row.op === 'set_day_grade') {
+    const date = p.date;
+    if (!(typeof date === 'string' && INBOX_YMD.test(date)) || date > todayDate()) return reject('date: a day that has happened');
+    if (!DAY_GRADES.some(g => g.id === p.verdict)) return reject('verdict: good, mixed or off');
+    const lines = Array.isArray(p.lines) ? p.lines.map(l => inboxText(l, DAY_GRADE_LINE_MAX)) : null;
+    if (!lines || !lines.length || lines.length > DAY_GRADE_LINES || lines.some(l => !l)) return reject('lines: 1 to ' + DAY_GRADE_LINES + ', each at most ' + DAY_GRADE_LINE_MAX + ' characters');
+    const id = 'dg-' + date, live = dayGradesLive().find(g => g.id === id);
+    if (live && live.verdict === p.verdict && JSON.stringify(live.lines) === JSON.stringify(lines)) return done('already so');
+    state.dayGrades = asArray(state.dayGrades).filter(g => !g || g.id !== id)
+      .concat([{ id, date, verdict: p.verdict, lines, by: 'tracker', createdAt: nowIso() }]);
+    return done(null, true);
+  }
+  if (row.op === 'delete_day_grade') {
+    const id = 'dg-' + p.date, live = dayGradesLive().find(g => g.id === id);
+    if (!live) return done('already deleted');
+    tombstone('dayGrades', id);
+    state.dayGrades = asArray(state.dayGrades).filter(g => !g || g.id !== id);
     return done(null, true);
   }
 
@@ -15107,6 +15597,8 @@ document.getElementById('week-close-btn').addEventListener('click', closeWeekVie
 document.getElementById('people-close-btn').addEventListener('click', closePeople);
 document.getElementById('people-back-btn').addEventListener('click', () => { peopleView = 'list'; peopleSelectedId = null; renderPeople(); });
 document.getElementById('people-body').addEventListener('click', onPeopleBodyClick);
+document.getElementById('people-body').addEventListener('input', onPeopleSearch);     // v142
+document.getElementById('people-body').addEventListener('keydown', onPeopleBodyKey);
 peopleSheet.addEventListener('click', e => { if (e.target === peopleSheet) closePeopleSheet(); });
 
 // ---- Goals wiring ----
@@ -15151,10 +15643,12 @@ document.getElementById('stats-doorways').addEventListener('click', e => {
     case 'focus':    openFocusDoorway();  break;
     case 'vault':    openVault();         break;
     case 'journal':  openJournalDoorway(); break;
+    case 'days':     openDaysDoorway(); break;   // v142
   }
 });
 
 document.getElementById('habits-close-btn').addEventListener('click', closeHabitsDoorway);
+document.getElementById('daysstats-close-btn').addEventListener('click', closeDaysDoorway);   // v142
 document.getElementById('habits-back-btn').addEventListener('click', () => {
   habitsHeatmapBlock = null;
   renderHabitsDoorway();

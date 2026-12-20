@@ -67,24 +67,26 @@ const check = (name, ok, extra) => { if (ok) { pass++; console.log('PASS ' + nam
   check('Undo can clear them again (empty text, empty list)', r.status === 'applied' && s.role === '' && Array.isArray(s.circles) && s.circles.length === 0, JSON.stringify(s));
   await apply({ op_id: 'e9', op: 'edit_person', payload: { person_id: 'p-v', name: 'Vincent', set: { circles: ['RecoverIQ'], role: 'business partner' } } });
 
-  // The People room
-  await page.evaluate(() => { localStorage.removeItem(PEOPLE_VIEW_KEY); switchTab('today'); openPeopleView(); });
+  // The People room (v142: By group became Folders, with his groups inside groups; people-groups-check.js has the rest)
+  await page.evaluate(() => { localStorage.removeItem(PEOPLE_VIEW_KEY); peopleFolder = ''; peopleQuery = ''; switchTab('today'); openPeopleView(); });
   const room = () => page.evaluate(() => {
     const body = document.getElementById('people-body');
     return { secs: [...body.querySelectorAll('.people-sec')].map(sec => ({ title: sec.querySelector('.people-sec-title').firstChild.textContent,
-      loose: [...sec.querySelectorAll(':scope > .people-list .people-row-name')].map(n => n.textContent),
-      circles: [...sec.querySelectorAll('.people-circle')].map(c => [c.querySelector('.people-circle-title').firstChild.textContent, [...c.querySelectorAll('.people-row-name')].map(n => n.textContent)]) })),
-      flat: [...body.querySelectorAll(':scope .vault-section > .people-list .people-row-name')].map(n => n.textContent),
+      loose: [...sec.querySelectorAll('.people-row-name')].map(n => n.textContent) })),
+      tiles: [...body.querySelectorAll('.people-tile-name')].map(n => n.textContent),
+      flat: [...body.querySelectorAll('#people-view-body > .people-list .people-row-name')].map(n => n.textContent),
       on: (body.querySelector('.people-view-btn.on') || {}).textContent, text: body.textContent,
       who: [...body.querySelectorAll('.people-row')].filter(x => x.querySelector('.people-row-name').textContent === 'Jake').map(x => (x.querySelector('.people-row-who') || {}).textContent)[0] };
   });
   let v = await room();
-  check('People opens by group: Family, Friends, Work, then No group', v.on === 'By group' && JSON.stringify(v.secs.map(x => x.title)) === '["Family","Friends","Work","No group"]', JSON.stringify(v.secs.map(x => x.title)));
-  const friends = v.secs.find(x => x.title === 'Friends');
-  check('his circles sit inside the group (biggest first), someone in two circles shows in both, most important first',
-    JSON.stringify(friends.circles) === '[["UNG",["Sarah","Jake"]],["Gym",["Jake"]],["Nighthawks",["Sarah"]]]' && JSON.stringify(friends.loose) === '["Sam"]', JSON.stringify(friends));
-  check('Riley, with no group yet, is under No group', JSON.stringify(v.secs[3].loose) === '["Riley"]', JSON.stringify(v.secs[3]));
-  check('a row says who they are to him', v.who === 'roommate', v.who);
+  check('People opens in Folders (v142): Family, Friends, Work as groups, Riley not in one yet', v.on === 'Folders' && JSON.stringify(v.tiles) === '["Family","Friends","Work"]'
+    && JSON.stringify(v.flat) === '["Riley"]', JSON.stringify(v));
+  await page.click('.people-tile >> text=Friends');
+  v = await room();
+  check('his circles are groups inside the group (v142), with whoever is right in it', JSON.stringify(v.tiles) === '["Gym","Nighthawks","UNG"]' && JSON.stringify(v.flat) === '["Sam"]', JSON.stringify(v));
+  await page.click('.people-tile >> text=UNG');
+  v = await room();
+  check('someone in two circles shows in both; a row says who they are to him', JSON.stringify(v.flat) === '["Sarah","Jake"]' && v.who === 'roommate', JSON.stringify(v));
   check('no overdue, scores or red states on people', !/overdue|score|streak/i.test(v.text));
   await page.click('.people-view-btn[data-view="importance"]');
   v = await room();
@@ -101,21 +103,22 @@ const check = (name, ok, extra) => { if (ok) { pass++; console.log('PASS ' + nam
   const detail = () => page.evaluate(() => [...document.querySelectorAll('.people-prof-row')].map(r => [r.children[0].textContent, r.children[1].textContent]));
   let d = await detail();
   const dm = Object.fromEntries(d);
-  check('their page shows group › circles, relationship, role, importance, how they met and birthday',
-    dm['Group'] === 'Friends › UNG, Nighthawks' && dm['Relationship'] === 'classmate' && dm['Role'] === 'study buddy' && dm['Importance'] === 'Inner circle'
+  check('their page shows their groups (v142: as paths), relationship, role, importance, how they met and birthday',
+    dm['Groups'] === 'Friends › UNG Friends › Nighthawks' && dm['Relationship'] === 'classmate' && dm['Role'] === 'study buddy' && dm['Importance'] === 'Inner circle'
     && dm['How you met'] === 'Nighthawks event, Sept' && /December 5|5 December/.test(dm['Birthday']), JSON.stringify(d));
   check('a link shows on her page ("Jake\'s sister")', dm['Linked'] === "Jake's sister", dm['Linked']);
   await page.evaluate(() => { peopleSelectedId = 'p-jake'; renderPeople(); });
   d = Object.fromEntries(await detail());
   check('and on his ("Sarah (sister)")', d['Linked'] === 'Sarah (sister)' && /March 9|9 March/.test(d['Birthday']) && /2004/.test(d['Birthday']), JSON.stringify(d));
-  await page.click('.people-link');
+  await page.click('.people-link >> text=Sarah (sister)');
   check('tapping a link opens that person', await page.evaluate(() => peopleSelectedId === 'p-sarah'));
 
-  // The sheet edits all of it
+  // The sheet edits all of it (v142: groups instead of Group and Circles)
   await page.evaluate(() => openPersonSheet('p-sam'));
-  await page.selectOption('#person-group', 'school');
+  await page.click('[data-grp-rm="0"]');
+  await page.fill('#person-group-new', 'School');
+  await page.click('[data-grp-new]');
   await page.selectOption('#person-importance', 'close');
-  await page.fill('#person-circles', 'Calc I,  UNG ,calc i');
   await page.fill('#person-relationship', 'classmate');
   await page.fill('#person-met', 'Calc I, first day');
   await page.selectOption('#person-bmonth', '02');
@@ -123,7 +126,7 @@ const check = (name, ok, extra) => { if (ok) { pass++; console.log('PASS ' + nam
   await page.click('[data-person="save"]');
   const err = await page.evaluate(() => { const e = document.getElementById('person-err'); return e && !e.hidden && e.textContent; });
   s = await person('p-sam');
-  check('a birthday that doesn\'t exist (Feb 30) says so and saves nothing', /real date/.test(err || '') && s.group === 'friends', `${err} ${s.group}`);
+  check('a birthday that doesn\'t exist (Feb 30) says so and saves nothing', /real date/.test(err || '') && JSON.stringify(s.groups) === '["pg-friends"]', `${err} ${JSON.stringify(s.groups)}`);
   await page.selectOption('#person-bday', '28');
   await page.fill('#person-byear', '2005');
   await page.fill('#person-link-as', 'cousin');
@@ -131,22 +134,23 @@ const check = (name, ok, extra) => { if (ok) { pass++; console.log('PASS ' + nam
   await page.click('[data-link-add]');
   await page.click('[data-person="save"]');
   s = await person('p-sam');
-  check('the sheet saves group, importance, circles (no repeats), relationship, how they met, birthday and a new link',
-    s.group === 'school' && s.importance === 'close' && JSON.stringify(s.circles) === '["Calc I","UNG"]' && s.relationship === 'classmate'
+  check('the sheet saves groups, importance, relationship, how they met, birthday and a new link',
+    s.groups.length === 1 && await page.evaluate(id => peopleGroupPathText(id), s.groups[0]) === 'School' && s.importance === 'close' && s.relationship === 'classmate'
     && s.met === 'Calc I, first day' && s.birthday === '2005-02-28' && JSON.stringify(s.links) === '[{"to":"p-v","as":"cousin"}]', JSON.stringify(s));
   await page.evaluate(() => openPersonSheet('p-sam'));
   await page.click('[data-link-rm="0"]');
-  await page.selectOption('#person-group', '');
+  await page.click('[data-grp-rm="0"]');
   await page.click('[data-person="save"]');
   s = await person('p-sam');
-  check('and takes a link or the group off again', JSON.stringify(s.links) === '[]' && s.group === '' && s.importance === 'close', JSON.stringify(s));
+  check('and takes a link or a group off again', JSON.stringify(s.links) === '[]' && JSON.stringify(s.groups) === '[]' && s.importance === 'close', JSON.stringify(s));
   await page.evaluate(() => openPersonSheet(null));
   await page.fill('#person-name', 'Dana');
-  await page.selectOption('#person-group', 'work');
+  await page.selectOption('#person-group-add', 'pg-work');
+  await page.click('[data-grp-add]');
   await page.fill('#person-role', 'mentor');
   await page.click('[data-person="save"]');
   s = await page.evaluate(() => JSON.parse(JSON.stringify(peopleList().find(p => p.name === 'Dana'))));
-  check('someone new can start with a group and a role', s && s.group === 'work' && s.role === 'mentor', JSON.stringify(s));
+  check('someone new can start with a group and a role', s && JSON.stringify(s.groups) === '["pg-work"]' && s.role === 'mentor', JSON.stringify(s));
 
   // Birthdays on the morning card
   const html = await page.evaluate(() => iGetToCardHtml({ line: 'x', items: [{ when: '9am', what: 'Calc' }], birthdays: ["Sarah's birthday", "<b>Mom</b>'s birthday (turns 50)", 'three', 'four'] }));

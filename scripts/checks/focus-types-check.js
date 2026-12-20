@@ -14,9 +14,9 @@ const check = (name, ok, extra) => { if (ok) { pass++; console.log('PASS ' + nam
   await page.goto(APP);
   await page.waitForFunction(() => typeof state === 'object' && typeof openFocusTypesSheet === 'function');
   await page.evaluate(() => document.querySelectorAll('.modal.open').forEach(m => m.classList.remove('open')));
-  check('the app is v141', await page.evaluate(() => APP_VERSION === 'v141'));
+  check('the app is v141 or later', await page.evaluate(() => Number(APP_VERSION.slice(1)) >= 141));
   const sw = await page.evaluate(async () => (await fetch('sw.js')).text());
-  check('the offline copy is v141 too', /const VERSION = 'v141'/.test(sw));
+  check('the offline copy matches the app', (sw.match(/const VERSION = '(v\d+)'/) || [])[1] === await page.evaluate(() => APP_VERSION));
 
   // 1. No cap in the app: add types until there are 9 active
   const names = ['Pelora', 'BSI', 'Roblox', 'Calc', 'CSCI', 'Gym', 'Chess', 'Reading 2'];
