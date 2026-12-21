@@ -927,7 +927,7 @@ const SCHEMA_VERSION = 17;
 // Human-facing build tag shown in Settings and stamped into every export legend.
 // BUMP THIS TOGETHER WITH sw.js VERSION on every deploy — a stale tag is how a
 // rolled-back build went unnoticed for two days.
-const APP_VERSION = 'v142';
+const APP_VERSION = 'v143';
 
 // v109 (Nov 2, "it looks like AI slop ... modern and readable"): one line-icon set
 // instead of emoji tiles. Fixed paths only; nothing stored is ever put in here.
@@ -13753,14 +13753,17 @@ const INBOX_V104_OPS = ['edit_item', 'delete_item', 'uncomplete_item', 'uncheck_
   // v141: focus types from the Hub
   'add_focus_type', 'archive_focus_type',
   // v142: his People groups and the day grade
-  'add_people_group', 'edit_people_group', 'delete_people_group', 'set_day_grade', 'delete_day_grade'];
+  'add_people_group', 'edit_people_group', 'delete_people_group', 'set_day_grade', 'delete_day_grade',
+  // v143: Undo of a People merge (or a remove) brings the person back
+  'restore_person'];
 // v110: rows sent together share created_at, so a new person goes in before the
 // conversation logged with them, and removing a person waits for their
 // conversations to go first (Undo sends both at once).
 const INBOX_RANK = { add_person: 0, delete_person: 2, add_goal: 0, delete_goal: 2, add_week_item: 0, delete_week_item: 2,
   add_time_project: 0, delete_time_project: 2,
   add_focus_type: 0, archive_focus_type: 0,
-  add_people_group: -1, delete_people_group: 3 };   // v142: a group before the people put in it, and gone only after they're out   // v141: a focus type before the sessions logged under it   // v139: a project before the entries that name it   // v133: a goal before its tasks, its tasks before it goes
+  add_people_group: -1, delete_people_group: 3,
+  restore_person: 0 };   // v143: back before the conversations that come back to them   // v142: a group before the people put in it, and gone only after they're out   // v141: a focus type before the sessions logged under it   // v139: a project before the entries that name it   // v133: a goal before its tasks, its tasks before it goes
 const INBOX_NAME_MAX = 80, INBOX_ABOUT_MAX = 240, INBOX_RECAP_MAX = 2000, INBOX_NOTE_MAX = 400;
 const INBOX_REVIEW_KEYS = ['q1', 'q2', 'q3', 'q4', 'q5', 'social'];
 const INBOX_REVIEW_MAX = 4000;
@@ -14236,6 +14239,23 @@ function applyInboxRow(row) {
     state.people = peopleList().filter(x => x.id !== person.id);
     delete personNotesData()[person.id];
     if (peopleSelectedId === person.id) { peopleView = 'list'; peopleSelectedId = null; }
+    return done(null, true);
+  }
+
+  // v143 (Dec 20): Undo of a merge or a remove. Jase: "same person good catch" (Connor and Conner Darby), and the
+  // Hub could only leave a note. A merge moves the other entry's conversations and removes it; its Undo brings it
+  // back with the SAME id (so its conversations can come back to it) and a fresh createdAt, later than its removal,
+  // so a sync with another device keeps it.
+  if (row.op === 'restore_person') {
+    const rec = p.record;
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec) || typeof rec.id !== 'string' || !rec.id || !inboxText(rec.name, INBOX_NAME_MAX)) return reject('invalid record');
+    const live = findPerson(rec.id);
+    if (live && !isTombstoned(tomb, 'people', live)) return done('already present');
+    const copy = JSON.parse(JSON.stringify(rec));
+    copy.firstCreatedAt = copy.firstCreatedAt || copy.createdAt || null;
+    copy.createdAt = nowIso();
+    state.people = peopleList().filter(x => x.id !== rec.id).concat([copy]);
+    if (p.notes && typeof p.notes === 'object' && !Array.isArray(p.notes)) personNotesData()[rec.id] = JSON.parse(JSON.stringify(p.notes));
     return done(null, true);
   }
 
